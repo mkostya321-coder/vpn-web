@@ -14,6 +14,8 @@ from typing import List
 from database import (init_db, get_db, User, Tariff, WheelItem, 
                        PromoCode, UserPromo, Transaction, Admin, async_session)
 
+# --- 1. НАСТРОЙКА И ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+
 class NoCacheStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
         r = await super().get_response(path, scope)
@@ -68,15 +70,18 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# ===== ИНТЕГРАЦИЯ С REMNAWAVE =====
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE ---
+
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
     rw_token = os.getenv("REMNAWAVE_TOKEN")
+    
     if not rw_url or not rw_token:
-        print("Ошибка: не заданы REMNAWAVE_URL или REMNAWAVE_TOKEN")
-        return None
-
+        return None, "В Amvera не заданы переменные REMNAWAVE_URL или REMNAWAVE_TOKEN"
+    
+    rw_url = rw_url.rstrip('/')
     headers = {"Authorization": f"Bearer {rw_token}", "Content-Type": "application/json"}
+    
     days = max(1, days)
     expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
@@ -89,20 +94,29 @@ async def create_remnawave_user(username: str, days: int, devices: int):
     }
 
     async with aiohttp.ClientSession() as session:
-        # Пытаемся создать
+        # 1. Пытаемся создать
         async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
             if resp.status in [200, 201]:
                 data = await resp.json()
-                return data.get("response", {}).get("subscriptionUrl") or data.get("subscriptionUrl")
+                url = data.get("response", {}).get("subscriptionUrl") or data.get("subscriptionUrl")
+                return url, None
+                
             elif resp.status == 400:
-                # Если существует — обновляем
+                # 2. Если пользователь уже есть — обновляем
                 async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
                     if patch_resp.status in [200, 201]:
                         data = await patch_resp.json()
-                        return data.get("response", {}).get("subscriptionUrl") or data.get("subscriptionUrl")
-            return None
+                        url = data.get("response", {}).get("subscriptionUrl") or data.get("subscriptionUrl")
+                        return url, None
+                    else:
+                        err_text = await patch_resp.text()
+                        return None, f"Ошибка обновления Remnawave: {err_text}"
+            else:
+                err_text = await resp.text()
+                return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
 
-# --- Модели ---
+# --- 3. МОДЕЛИ ЗАПРОСОВ ---
+
 class UserSync(BaseModel):
     tg_id: int; username: str; nickname: str
 class BalanceUpdate(BaseModel):
@@ -144,6 +158,8 @@ class AdminCreateRequest(BaseModel):
 async def add_transaction(db, user_id, amount, type_):
     db.add(Transaction(user_id=user_id, amount=amount, type=type_))
     await db.commit()
+
+# --- 4. ЭНДПОИНТЫ ---
 
 @app.post("/api/user/sync")
 async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db)):
@@ -344,6 +360,8 @@ async def update_wheel_order(data: WheelOrderUpdate, db: AsyncSession = Depends(
     await db.commit()
     return {"ok": True}
 
+# --- 5. СОЗДАНИЕ VPN КЛЮЧА ---
+
 @app.post("/api/create-vpn")
 async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db)):
     user = await db.get(User, req.telegram_id)
@@ -360,21 +378,22 @@ async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db))
             days_left = max(1, (exp - now).days)
             devices_to_use = user.active_fixed_devices or 1
         else:
-            return {"ok": False, "error": "Срок действия пакетного тарифа истек. Купите новый."}
+            return {"ok": False, "error": "Срок действия тарифа истек. Купите новый."}
     else:
         if user.balance < user.daily_price:
-            return {"ok": False, "error": "Недостаточно средств на балансе для продления."}
-        
+            return {"ok": False, "error": "Недостаточно средств на балансе."}
         days_left = int(user.balance // user.daily_price)
         devices_to_use = req.devices
 
     username = f"tg_{user.id}"
-    sub_url = await create_remnawave_user(username, days_left, devices_to_use)
+    sub_url, error_msg = await create_remnawave_user(username, days_left, devices_to_use)
     
     if sub_url:
         return {"ok": True, "subscription_url": sub_url}
     else:
-        return {"ok": False, "error": "Ошибка API Remnawave."}
+        return {"ok": False, "error": error_msg}
+
+# --- 6. ОСТАЛЬНЫЕ ЭНДПОИНТЫ ---
 
 @app.post("/api/support")
 async def send_support(req: SupportRequest):
