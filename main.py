@@ -70,7 +70,34 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННЫЙ ЭНДПОИНТ) ---
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННЫЙ ПОЛУЧАТЕЛЬ ДАННЫХ) ---
+
+async def _fetch_user_data_safe(rw_url, username, headers, session):
+    """Пробует получить данные пользователя или подписки, устойчиво к 204."""
+    # Попытка 1: /api/users/by-username/{username}
+    async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
+        if resp.status == 200:
+            return await resp.json(), "user"
+        # если 204 - пробуем следующий
+
+    # Попытка 2: /api/subscriptions/by-username/{username}
+    async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as resp:
+        if resp.status == 200:
+            return await resp.json(), "subscription"
+    
+    return None, None
+
+def _extract_short_uuid(data, source):
+    """Извлекает shortUuid из ответа API (user или subscription)."""
+    if not data: return None
+    inner = data.get("response", data)
+    if source == "user":
+        return inner.get("shortUuid")
+    elif source == "subscription":
+        # В ответе подписки shortUuid может лежать в разных местах
+        sub = inner.get("subscription", inner)
+        return sub.get("shortUuid")
+    return None
 
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
@@ -94,52 +121,41 @@ async def create_remnawave_user(username: str, days: int, devices: int):
     }
 
     async with aiohttp.ClientSession() as session:
-        # 1. Пытаемся создать пользователя
+        # Создаем или обновляем
         async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
             if resp.status in [200, 201, 204]:
-                # 2. Запрашиваем данные по правильному эндпоинту by-username
-                async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
-                    if get_resp.status == 200:
-                        user_data = await get_resp.json()
-                        inner_data = user_data.get("response", user_data)
-                        short_uuid = inner_data.get("shortUuid")
-                        
-                        if short_uuid:
-                            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-                            sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
-                            return sub_url, None
-                        else:
-                            return None, "В ответе Remnawave отсутствует shortUuid"
-                    else:
-                        err_text = await get_resp.text()
-                        return None, f"Ошибка получения данных пользователя (Код {get_resp.status}): {err_text}"
-            
-            # Если пользователь уже существует, обновляем его
+                # Успех (204 - пустое тело, но пользователь создан)
+                pass
             elif resp.status == 400:
                 async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
-                    if patch_resp.status in [200, 201, 204]:
-                        async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
-                            if get_resp.status == 200:
-                                user_data = await get_resp.json()
-                                inner_data = user_data.get("response", user_data)
-                                short_uuid = inner_data.get("shortUuid")
-                                if short_uuid:
-                                    sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-                                    sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
-                                    return sub_url, None
-                                return None, "В ответе после обновления отсутствует shortUuid"
-                            else:
-                                err_text = await get_resp.text()
-                                return None, f"Ошибка получения данных после обновления (Код {get_resp.status}): {err_text}"
-                    else:
+                    if patch_resp.status not in [200, 201, 204]:
                         err_text = await patch_resp.text()
                         return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text}"
             else:
                 err_text = await resp.text()
                 return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
 
+        # Даем панели секунду на обработку
+        await asyncio.sleep(1)
 
-# --- 3. МОДЕЛИ ЗАПРОСОВ ---
+        # Получаем данные (пробуем user, потом subscription)
+        data, source = await _fetch_user_data_safe(rw_url, username, headers, session)
+        if not data:
+            return None, "Не удалось получить данные пользователя (204/пусто) ни через users, ни через subscriptions"
+
+        short_uuid = _extract_short_uuid(data, source)
+        if not short_uuid:
+            return None, f"Данные получены, но shortUuid отсутствует (источник: {source})"
+
+        sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+        if not sub_domain.startswith("http"):
+            sub_url = f"https://{sub_domain}/{short_uuid}"
+        else:
+            sub_url = f"{sub_domain}/{short_uuid}"
+        return sub_url, None
+
+
+# --- 3. МОДЕЛИ ЗАПРОСОВ (без изменений) ---
 
 class UserSync(BaseModel):
     tg_id: int; username: str; nickname: str
@@ -183,7 +199,7 @@ async def add_transaction(db, user_id, amount, type_):
     db.add(Transaction(user_id=user_id, amount=amount, type=type_))
     await db.commit()
 
-# --- 4. ЭНДПОИНТЫ ---
+# --- 4. ЭНДПОИНТЫ (без изменений, кроме create-vpn) ---
 
 @app.post("/api/user/sync")
 async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db)):
@@ -384,7 +400,7 @@ async def update_wheel_order(data: WheelOrderUpdate, db: AsyncSession = Depends(
     await db.commit()
     return {"ok": True}
 
-# --- 5. СОЗДАНИЕ VPN КЛЮЧА ---
+# --- 5. СОЗДАНИЕ VPN КЛЮЧА (обновлено) ---
 
 @app.post("/api/create-vpn")
 async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db)):
@@ -417,7 +433,7 @@ async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db))
     else:
         return {"ok": False, "error": error_msg}
 
-# --- 6. ОСТАЛЬНЫЕ ЭНДПОИНТЫ ---
+# --- 6. ОСТАЛЬНЫЕ ЭНДПОИНТЫ (без изменений) ---
 
 @app.post("/api/support")
 async def send_support(req: SupportRequest):
