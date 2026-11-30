@@ -18,6 +18,7 @@ function selectDailyPlan(devices, priceDay) {
 function topUpBalance() {
     if (appState.user.is_blocked) return tg.showAlert('Ваш аккаунт заблокирован!');
     document.getElementById('topup-amount-input').value = '';
+    document.getElementById('topup-password-input').value = ''; // Очищаем поле пароля
     document.getElementById('topup-modal').classList.add('open');
 }
 function closeTopupModal() {
@@ -28,13 +29,18 @@ function setTopupAmount(a) {
 }
 async function confirmTopup() {
     const amount = parseFloat(document.getElementById('topup-amount-input').value);
+    const password = document.getElementById('topup-password-input').value;
+    
     if (isNaN(amount) || amount < 10) return tg.showAlert('Мин. сумма 10 ₽');
     if (amount > 100000) return tg.showAlert('Макс. сумма 100 000 ₽');
+    if (!password) return tg.showAlert('Введите пароль!');
+
     closeTopupModal();
+
     try {
         const res = await fetch('/api/user/balance', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({tg_id: appState.user.tg_id, amount})
+            body: JSON.stringify({tg_id: appState.user.tg_id, amount, password: password})
         });
         const data = await res.json();
         if (data.ok) {
@@ -42,7 +48,9 @@ async function confirmTopup() {
             updateUI();
             loadTransactions();
             tg.showAlert(`✅ Баланс пополнен на ${amount} ₽`);
-        } else tg.showAlert('Ошибка: ' + (data.error || ''));
+        } else {
+            tg.showAlert('❌ Ошибка: ' + (data.error || 'Не удалось пополнить'));
+        }
     } catch(e) { tg.showAlert('Ошибка сети'); }
 }
 
@@ -59,7 +67,12 @@ async function connectVpn() {
             body: JSON.stringify({telegram_id: appState.user.tg_id, devices: devicesToUse})
         });
         const data = await res.json();
-        document.getElementById('sub-link').textContent = data.subscription_url || 'Ошибка';
+        if(data.ok) {
+            document.getElementById('sub-link').textContent = data.subscription_url;
+        } else {
+            document.getElementById('sub-link').textContent = 'Ошибка';
+            tg.showAlert('❌ ' + data.error);
+        }
     } catch(e) { document.getElementById('sub-link').textContent = 'Ошибка сети'; }
 }
 function copyLink() {
