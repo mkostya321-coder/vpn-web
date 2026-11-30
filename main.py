@@ -70,7 +70,7 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE ---
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (С ПОДДЕРЖКОЙ 204 NO CONTENT) ---
 
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
@@ -94,26 +94,56 @@ async def create_remnawave_user(username: str, days: int, devices: int):
     }
 
     async with aiohttp.ClientSession() as session:
-        # 1. Пытаемся создать
+        # 1. Пытаемся создать пользователя
         async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
-            if resp.status in [200, 201]:
-                data = await resp.json()
-                url = data.get("response", {}).get("subscriptionUrl") or data.get("subscriptionUrl")
-                return url, None
-                
+            if resp.status in [200, 201, 204]:
+                # 2. Запрашиваем данные созданного пользователя, чтобы получить shortUuid
+                async with session.get(f"{rw_url}/api/users/{username}", headers=headers) as get_resp:
+                    if get_resp.status == 200:
+                        user_data = await get_resp.json()
+                        inner_data = user_data.get("response", user_data)
+                        short_uuid = inner_data.get("shortUuid")
+                        
+                        if short_uuid:
+                            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+                            if not sub_domain.startswith("http"):
+                                sub_url = f"https://{sub_domain}/{short_uuid}"
+                            else:
+                                sub_url = f"{sub_domain}/{short_uuid}"
+                            return sub_url, None
+                        else:
+                            return None, "Не удалось найти shortUuid в ответе Remnawave"
+                    else:
+                        err_text = await get_resp.text()
+                        return None, f"Не удалось получить данные пользователя: {err_text}"
+            
+            # Если пользователь уже существует (400 Bad Request), обновляем его
             elif resp.status == 400:
-                # 2. Если пользователь уже есть — обновляем
                 async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
-                    if patch_resp.status in [200, 201]:
-                        data = await patch_resp.json()
-                        url = data.get("response", {}).get("subscriptionUrl") or data.get("subscriptionUrl")
-                        return url, None
+                    if patch_resp.status in [200, 201, 204]:
+                        async with session.get(f"{rw_url}/api/users/{username}", headers=headers) as get_resp:
+                            if get_resp.status == 200:
+                                user_data = await get_resp.json()
+                                inner_data = user_data.get("response", user_data)
+                                short_uuid = inner_data.get("shortUuid")
+                                if short_uuid:
+                                    sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+                                    if not sub_domain.startswith("http"):
+                                        sub_url = f"https://{sub_domain}/{short_uuid}"
+                                    else:
+                                        sub_url = f"{sub_domain}/{short_uuid}"
+                                    return sub_url, None
+                                return None, "Не удалось найти shortUuid после обновления"
+                            else:
+                                err_text = await get_resp.text()
+                                return None, f"Не удалось получить данные после обновления: {err_text}"
                     else:
                         err_text = await patch_resp.text()
                         return None, f"Ошибка обновления Remnawave: {err_text}"
             else:
                 err_text = await resp.text()
                 return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
+
 
 # --- 3. МОДЕЛИ ЗАПРОСОВ ---
 
@@ -154,6 +184,7 @@ class AdminLoginRequest(BaseModel):
     tg_username: str; login: str; password: str
 class AdminCreateRequest(BaseModel):
     requester_id: int; name: str; tg_username: str; login: str; password: str
+
 
 async def add_transaction(db, user_id, amount, type_):
     db.add(Transaction(user_id=user_id, amount=amount, type=type_))
