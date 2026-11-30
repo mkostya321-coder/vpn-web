@@ -84,8 +84,10 @@ class Admin(Base):
 
 async def init_db():
     async with engine.begin() as conn:
+        # Создаем все таблицы, если их нет
         await conn.run_sync(Base.metadata.create_all)
         
+        # --- МИГРАЦИИ ДЛЯ СТАРЫХ БАЗ ---
         result = await conn.execute(text("PRAGMA table_info(users)"))
         cols = [row[1] for row in result.fetchall()]
         if 'is_blocked' not in cols:
@@ -104,9 +106,10 @@ async def init_db():
         cols = [row[1] for row in result.fetchall()]
         if 'prize_type' not in cols:
             await conn.execute(text("ALTER TABLE wheel_items ADD COLUMN prize_type VARCHAR DEFAULT 'topup'"))
-        
-        print("База данных готова.")
-        
+            
+        print("Проверка базы данных завершена.")
+
+        # Заполнение дефолтными данными
         from sqlalchemy import select
         async with async_session() as session:
             res = await session.execute(select(Tariff))
