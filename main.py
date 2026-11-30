@@ -70,24 +70,7 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННАЯ) ---
-
-async def get_remnawave_user_data(rw_url, username, headers, session):
-    """Пробует получить данные пользователя разными способами (для совместимости с разными версиями API)"""
-    # Вариант 1: /api/users/{username}
-    async with session.get(f"{rw_url}/api/users/{username}", headers=headers) as resp:
-        if resp.status == 200:
-            return await resp.json()
-            
-    # Вариант 2: /api/users/by-username/{username}
-    async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200:
-            return await resp.json()
-            
-    # Если ничего не сработало - возвращаем последнюю ошибку
-    async with session.get(f"{rw_url}/api/users/{username}", headers=headers) as resp:
-        err_text = await resp.text()
-        return {"__error__": f"Код {resp.status}: {err_text}"}
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННЫЙ ЭНДПОИНТ) ---
 
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
@@ -106,7 +89,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
         "username": username,
         "expireAt": expire_date,
         "hwidDeviceLimit": devices,
-        "dataLimit": 0, 
+        "dataLimit": 0,
         "status": "ACTIVE"
     }
 
@@ -114,48 +97,43 @@ async def create_remnawave_user(username: str, days: int, devices: int):
         # 1. Пытаемся создать пользователя
         async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
             if resp.status in [200, 201, 204]:
-                # 2. Запрашиваем данные, чтобы получить shortUuid
-                user_data = await get_remnawave_user_data(rw_url, username, headers, session)
-                
-                if "__error__" in user_data:
-                    return None, f"Ошибка получения данных: {user_data['__error__']}"
-                
-                inner_data = user_data.get("response", user_data)
-                short_uuid = inner_data.get("shortUuid")
-                
-                if short_uuid:
-                    sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-                    if not sub_domain.startswith("http"):
-                        sub_url = f"https://{sub_domain}/{short_uuid}"
-                    else:
-                        sub_url = f"{sub_domain}/{short_uuid}"
-                    return sub_url, None
-                else:
-                    return None, "Не удалось найти shortUuid в ответе Remnawave"
-            
-            # Если пользователь уже существует (400 Bad Request), обновляем его
-            elif resp.status == 400:
-                async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
-                    if patch_resp.status in [200, 201, 204]:
-                        user_data = await get_remnawave_user_data(rw_url, username, headers, session)
-                        
-                        if "__error__" in user_data:
-                            return None, f"Ошибка получения данных после обновления: {user_data['__error__']}"
-                        
+                # 2. Запрашиваем данные по правильному эндпоинту by-username
+                async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
+                    if get_resp.status == 200:
+                        user_data = await get_resp.json()
                         inner_data = user_data.get("response", user_data)
                         short_uuid = inner_data.get("shortUuid")
                         
                         if short_uuid:
                             sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-                            if not sub_domain.startswith("http"):
-                                sub_url = f"https://{sub_domain}/{short_uuid}"
-                            else:
-                                sub_url = f"{sub_domain}/{short_uuid}"
+                            sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
                             return sub_url, None
-                        return None, "Не удалось найти shortUuid после обновления"
+                        else:
+                            return None, "В ответе Remnawave отсутствует shortUuid"
+                    else:
+                        err_text = await get_resp.text()
+                        return None, f"Ошибка получения данных пользователя (Код {get_resp.status}): {err_text}"
+            
+            # Если пользователь уже существует, обновляем его
+            elif resp.status == 400:
+                async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
+                    if patch_resp.status in [200, 201, 204]:
+                        async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
+                            if get_resp.status == 200:
+                                user_data = await get_resp.json()
+                                inner_data = user_data.get("response", user_data)
+                                short_uuid = inner_data.get("shortUuid")
+                                if short_uuid:
+                                    sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+                                    sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
+                                    return sub_url, None
+                                return None, "В ответе после обновления отсутствует shortUuid"
+                            else:
+                                err_text = await get_resp.text()
+                                return None, f"Ошибка получения данных после обновления (Код {get_resp.status}): {err_text}"
                     else:
                         err_text = await patch_resp.text()
-                        return None, f"Ошибка обновления Remnawave: {err_text}"
+                        return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text}"
             else:
                 err_text = await resp.text()
                 return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
