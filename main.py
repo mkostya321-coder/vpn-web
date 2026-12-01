@@ -15,6 +15,8 @@ from typing import List
 from database import (init_db, get_db, User, Tariff, WheelItem, 
                        PromoCode, UserPromo, Transaction, Admin, async_session)
 
+# --- 1. НАСТРОЙКА И ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+
 class NoCacheStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
         r = await super().get_response(path, scope)
@@ -69,20 +71,29 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- ИНТЕГРАЦИЯ С REMNAWAVE ---
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННЫЙ ПОЛУЧАТЕЛЬ ДАННЫХ) ---
 
 async def _fetch_user_data_safe(rw_url, username, headers, session):
+    """Пробует получить данные пользователя или подписки, устойчиво к 204."""
+    # Попытка 1: /api/users/by-username/{username}
     async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200: return await resp.json(), "user"
+        if resp.status == 200:
+            return await resp.json(), "user"
+
+    # Попытка 2: /api/subscriptions/by-username/{username}
     async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200: return await resp.json(), "subscription"
+        if resp.status == 200:
+            return await resp.json(), "subscription"
+    
     return None, None
 
 def _extract_short_uuid(data, source):
+    """Извлекает shortUuid из ответа API (user или subscription)."""
     if not data: return None
     inner = data.get("response", data)
-    if source == "user": return inner.get("shortUuid")
-    if source == "subscription":
+    if source == "user":
+        return inner.get("shortUuid")
+    elif source == "subscription":
         sub = inner.get("subscription", inner)
         return sub.get("shortUuid")
     return None
@@ -90,22 +101,30 @@ def _extract_short_uuid(data, source):
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
     rw_token = os.getenv("REMNAWAVE_TOKEN")
-    if not rw_url or not rw_token: return None, "Нет переменных REMNAWAVE_URL или TOKEN в Amvera"
+    
+    if not rw_url or not rw_token:
+        return None, "В Amvera не заданы переменные REMNAWAVE_URL или REMNAWAVE_TOKEN"
     
     rw_url = rw_url.rstrip('/')
     headers = {"Authorization": f"Bearer {rw_token}", "Content-Type": "application/json"}
+    
     days = max(1, days)
     expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
     payload = {
-        "username": username, "expireAt": expire_date,
-        "hwidDeviceLimit": devices, "dataLimit": 0, "status": "ACTIVE"
+        "username": username,
+        "expireAt": expire_date,
+        "hwidDeviceLimit": devices,
+        "dataLimit": 0,
+        "status": "ACTIVE"
     }
 
     try:
         async with aiohttp.ClientSession() as session:
+            # 1. Создаем или обновляем пользователя
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
-                if resp.status in [200, 201, 204]: pass
+                if resp.status in [200, 201, 204]:
+                    pass
                 elif resp.status == 400:
                     async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
                         if patch_resp.status not in [200, 201, 204]:
@@ -115,20 +134,29 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:100]}"
 
-            await asyncio.sleep(1)
+            # 2. Даем панели время на обработку
+            await asyncio.sleep(1.5)
+
+            # 3. Получаем данные (пробуем user, потом subscription)
             data, source = await _fetch_user_data_safe(rw_url, username, headers, session)
-            if not data: return None, "Не удалось получить данные (пусто) ни через users, ни через subscriptions"
+            if not data:
+                return None, "Не удалось получить данные пользователя (204/пусто) ни через users, ни через subscriptions"
 
             short_uuid = _extract_short_uuid(data, source)
-            if not short_uuid: return None, f"Нет shortUuid в ответе (источник: {source})"
+            if not short_uuid:
+                return None, f"Данные получены, но shortUuid отсутствует (источник: {source})"
 
             sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-            sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
+            if not sub_domain.startswith("http"):
+                sub_url = f"https://{sub_domain}/{short_uuid}"
+            else:
+                sub_url = f"{sub_domain}/{short_uuid}"
             return sub_url, None
     except Exception as e:
         return None, f"Критическая ошибка при запросе к Remnawave: {str(e)}"
 
-# --- МОДЕЛИ ---
+# --- 3. МОДЕЛИ ЗАПРОСОВ ---
+
 class UserSync(BaseModel):
     tg_id: int; username: str; nickname: str
 class BalanceUpdate(BaseModel):
@@ -171,12 +199,16 @@ async def add_transaction(db, user_id, amount, type_):
     db.add(Transaction(user_id=user_id, amount=amount, type=type_))
     await db.commit()
 
-# --- ЭНДПОИНТЫ ---
+# --- 4. ЭНДПОИНТЫ ---
+
 @app.post("/api/user/sync")
 async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
-    if not u: u = User(id=data.tg_id, username=data.username, nickname=data.nickname); db.add(u)
-    else: u.username = data.username; u.nickname = data.nickname
+    if not u:
+        u = User(id=data.tg_id, username=data.username, nickname=data.nickname)
+        db.add(u)
+    else:
+        u.username = data.username; u.nickname = data.nickname
     await db.commit()
     return {"ok": True}
 
@@ -187,11 +219,14 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
     now = datetime.now(timezone.utc)
     ap = await db.execute(select(UserPromo).where(UserPromo.user_id == tg_id, UserPromo.expires_at > now))
     active_promo = ap.scalars().first()
-    discount = 0; discount_expires = None
+    discount = 0
+    discount_expires = None
     if active_promo:
         pc = await db.execute(select(PromoCode).where(PromoCode.code == active_promo.promo_code))
         p = pc.scalars().first()
-        if p: discount = p.discount_percent; discount_expires = active_promo.expires_at.isoformat() if active_promo.expires_at else None
+        if p:
+            discount = p.discount_percent
+            discount_expires = active_promo.expires_at.isoformat() if active_promo.expires_at else None
     return {"ok": True, "user": {
         "id": u.id, "username": u.username, "nickname": u.nickname,
         "balance": u.balance, "is_blocked": u.is_blocked,
@@ -199,7 +234,8 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
         "active_fixed_expires": u.active_fixed_expires.isoformat() if u.active_fixed_expires else None,
         "active_fixed_devices": u.active_fixed_devices,
         "last_spin": u.last_spin.isoformat() if u.last_spin else None,
-        "active_discount": discount, "discount_expires": discount_expires
+        "active_discount": discount,
+        "discount_expires": discount_expires
     }}
 
 @app.get("/api/user/{tg_id}/transactions")
@@ -212,7 +248,9 @@ async def get_transactions(tg_id: int, db: AsyncSession = Depends(get_db)):
 @app.post("/api/user/balance")
 async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
     secret_password = os.getenv("TOPUP_PASSWORD", "portugal102070")
-    if data.password.strip() != secret_password: return {"ok": False, "error": "Неверный пароль!"}
+    if data.password.strip() != secret_password:
+        return {"ok": False, "error": "Неверный пароль!"}
+
     u = await db.get(User, data.tg_id)
     if u:
         u.balance += data.amount
@@ -223,7 +261,9 @@ async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)
 @app.post("/api/admin/add_balance")
 async def admin_add_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
-    if u: u.balance += data.amount; await add_transaction(db, u.id, data.amount, "admin_add")
+    if u:
+        u.balance += data.amount
+        await add_transaction(db, u.id, data.amount, "admin_add")
     return {"ok": True, "balance": u.balance if u else 0}
 
 @app.post("/api/admin/set_balance")
@@ -249,11 +289,13 @@ async def buy_tariff(data: FixedTariffBuy, db: AsyncSession = Depends(get_db)):
     if active:
         pc = await db.execute(select(PromoCode).where(PromoCode.code == active.promo_code))
         p = pc.scalars().first()
-        if p and p.discount_percent > 0: price = round(t.price * (1 - p.discount_percent / 100), 1)
+        if p and p.discount_percent > 0:
+            price = round(t.price * (1 - p.discount_percent / 100), 1)
     if u.balance < price: return {"ok": False, "error": "Недостаточно средств"}
     u.balance -= price
     u.active_fixed_expires = datetime.now(timezone.utc) + timedelta(days=t.days)
-    u.active_fixed_desc = t.desc; u.active_fixed_devices = t.devices
+    u.active_fixed_desc = t.desc
+    u.active_fixed_devices = t.devices
     t.sold_count += 1
     await add_transaction(db, u.id, -price, "tariff_buy")
     return {"ok": True, "balance": u.balance}
@@ -286,7 +328,9 @@ async def admin_grant_tariff(data: AdminGrantTariff, db: AsyncSession = Depends(
 @app.post("/api/admin/cancel_tariff")
 async def admin_cancel_tariff(data: AdminResetCooldown, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
-    if u: u.active_fixed_expires = None; u.active_fixed_desc = None; u.active_fixed_devices = None; await db.commit()
+    if u:
+        u.active_fixed_expires = None; u.active_fixed_desc = None; u.active_fixed_devices = None
+        await db.commit()
     return {"ok": True}
 
 @app.post("/api/admin/reset_cooldown")
