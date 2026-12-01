@@ -71,32 +71,7 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННЫЙ ПОЛУЧАТЕЛЬ ДАННЫХ) ---
-
-async def _fetch_user_data_safe(rw_url, username, headers, session):
-    """Пробует получить данные пользователя или подписки, устойчиво к 204."""
-    # Попытка 1: /api/users/by-username/{username}
-    async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200:
-            return await resp.json(), "user"
-
-    # Попытка 2: /api/subscriptions/by-username/{username}
-    async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200:
-            return await resp.json(), "subscription"
-    
-    return None, None
-
-def _extract_short_uuid(data, source):
-    """Извлекает shortUuid из ответа API (user или subscription)."""
-    if not data: return None
-    inner = data.get("response", data)
-    if source == "user":
-        return inner.get("shortUuid")
-    elif source == "subscription":
-        sub = inner.get("subscription", inner)
-        return sub.get("shortUuid")
-    return None
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (СУПЕР-НАДЕЖНЫЙ ПОИСК) ---
 
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
@@ -121,7 +96,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
 
     try:
         async with aiohttp.ClientSession() as session:
-            # 1. Создаем или обновляем пользователя
+            # 1. Создаем или обновляем (игнорируем 204, так как это успех)
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
                 if resp.status in [200, 201, 204]:
                     pass
@@ -129,31 +104,40 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
                         if patch_resp.status not in [200, 201, 204]:
                             err_text = await patch_resp.text()
-                            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:100]}"
+                            return None, f"Ошибка обновления Remnawave: {err_text[:100]}"
                 else:
                     err_text = await resp.text()
-                    return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:100]}"
+                    return None, f"Ошибка создания Remnawave: {err_text[:100]}"
 
             # 2. Даем панели время на обработку
             await asyncio.sleep(1.5)
 
-            # 3. Получаем данные (пробуем user, потом subscription)
-            data, source = await _fetch_user_data_safe(rw_url, username, headers, session)
-            if not data:
-                return None, "Не удалось получить данные пользователя (204/пусто) ни через users, ни через subscriptions"
-
-            short_uuid = _extract_short_uuid(data, source)
+            # 3. Самый надежный способ в v3.0+: получаем весь список и ищем своего
+            short_uuid = None
+            async with session.get(f"{rw_url}/api/users", headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    # В разных версиях список может лежать в response или в users
+                    users_list = data.get("response", data.get("users", data))
+                    if isinstance(users_list, list):
+                        for u in users_list:
+                            if u.get("username") == username:
+                                short_uuid = u.get("shortUuid")
+                                break
+            
             if not short_uuid:
-                return None, f"Данные получены, но shortUuid отсутствует (источник: {source})"
+                return None, "Пользователь создан, но shortUuid не найден в списке пользователей"
 
+            # 4. Формируем ссылку
             sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
             if not sub_domain.startswith("http"):
                 sub_url = f"https://{sub_domain}/{short_uuid}"
             else:
                 sub_url = f"{sub_domain}/{short_uuid}"
             return sub_url, None
+
     except Exception as e:
-        return None, f"Критическая ошибка при запросе к Remnawave: {str(e)}"
+        return None, f"Критическая ошибка: {str(e)}"
 
 # --- 3. МОДЕЛИ ЗАПРОСОВ ---
 
@@ -341,7 +325,8 @@ async def admin_reset_cooldown(data: AdminResetCooldown, db: AsyncSession = Depe
 
 @app.post("/api/admin/reset_all_cooldowns")
 async def reset_all_cooldowns(db: AsyncSession = Depends(get_db)):
-    await db.execute(update(User).values(last_spin=None)); await db.commit()
+    await db.execute(update(User).values(last_spin=None))
+    await db.commit()
     return {"ok": True}
 
 @app.get("/api/tariffs")
@@ -357,7 +342,8 @@ async def add_tariff(data: TariffCreate, db: AsyncSession = Depends(get_db)):
 
 @app.delete("/api/tariffs/{id}")
 async def delete_tariff(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(Tariff).where(Tariff.id == id)); await db.commit()
+    await db.execute(delete(Tariff).where(Tariff.id == id))
+    await db.commit()
     return {"ok": True}
 
 @app.post("/api/wheel/spin")
@@ -394,7 +380,8 @@ async def add_wheel_item(data: WheelItemCreate, db: AsyncSession = Depends(get_d
 
 @app.delete("/api/wheel_items/{id}")
 async def delete_wheel_item(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(WheelItem).where(WheelItem.id == id)); await db.commit()
+    await db.execute(delete(WheelItem).where(WheelItem.id == id))
+    await db.commit()
     return {"ok": True}
 
 @app.post("/api/wheel_items/order")
@@ -491,7 +478,8 @@ async def create_promo(data: PromoCreate, db: AsyncSession = Depends(get_db)):
 
 @app.delete("/api/admin/promos/{id}")
 async def delete_promo(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(PromoCode).where(PromoCode.id == id)); await db.commit()
+    await db.execute(delete(PromoCode).where(PromoCode.id == id))
+    await db.commit()
     return {"ok": True}
 
 @app.get("/api/admin/user_promos/{tg_id}")
@@ -501,7 +489,8 @@ async def get_user_promos(tg_id: int, db: AsyncSession = Depends(get_db)):
 
 @app.delete("/api/admin/user_promos/{id}")
 async def remove_user_promo(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(UserPromo).where(UserPromo.id == id)); await db.commit()
+    await db.execute(delete(UserPromo).where(UserPromo.id == id))
+    await db.commit()
     return {"ok": True}
 
 @app.get("/api/owner/check/{tg_id}")
@@ -535,5 +524,6 @@ async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_
 @app.delete("/api/admin/{admin_id}")
 async def delete_admin(admin_id: int, requester_id: int, db: AsyncSession = Depends(get_db)):
     if not is_owner(requester_id): return {"ok": False, "error": "Доступ запрещен"}
-    await db.execute(delete(Admin).where(Admin.id == admin_id)); await db.commit()
+    await db.execute(delete(Admin).where(Admin.id == admin_id))
+    await db.commit()
     return {"ok": True}
