@@ -14,11 +14,11 @@ function selectDailyPlan(devices, priceDay) {
     updateUI();
 }
 
-// Пополнение
+// ===== ПОПОЛНЕНИЕ БАЛАНСА =====
 function topUpBalance() {
     if (appState.user.is_blocked) return tg.showAlert('Ваш аккаунт заблокирован!');
     document.getElementById('topup-amount-input').value = '';
-    document.getElementById('topup-password-input').value = ''; // Очищаем поле пароля
+    document.getElementById('topup-password-input').value = '';
     document.getElementById('topup-modal').classList.add('open');
 }
 function closeTopupModal() {
@@ -54,34 +54,47 @@ async function confirmTopup() {
     } catch(e) { tg.showAlert('Ошибка сети'); }
 }
 
-// Подключение VPN
+// ===== ПОДКЛЮЧЕНИЕ VPN =====
 async function connectVpn() {
     if (appState.user.is_blocked) return tg.showAlert('Аккаунт заблокирован!');
     const devicesToUse = (appState.user.activeFixed && appState.user.activeFixed.expires > Date.now())
         ? appState.user.activeFixedDevices : appState.user.selectedDevices;
+    
     switchTab('connect');
-    document.getElementById('sub-link').textContent = 'Получение...';
+    const linkEl = document.getElementById('sub-link');
+    linkEl.textContent = 'Получение...';
+
     try {
         const res = await fetch('/api/create-vpn', {
             method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({telegram_id: appState.user.tg_id, devices: devicesToUse})
         });
+        
+        // Если сервер вернул 500 или другую ошибку (не 200)
+        if (!res.ok) {
+            throw new Error(`Сервер вернул код ${res.status}`);
+        }
+
         const data = await res.json();
         if(data.ok) {
-            document.getElementById('sub-link').textContent = data.subscription_url;
+            linkEl.textContent = data.subscription_url;
         } else {
-            document.getElementById('sub-link').textContent = 'Ошибка';
+            linkEl.textContent = 'Ошибка';
             tg.showAlert('❌ ' + data.error);
         }
-    } catch(e) { document.getElementById('sub-link').textContent = 'Ошибка сети'; }
+    } catch(e) { 
+        linkEl.textContent = 'Ошибка';
+        tg.showAlert('❌ Сбой: ' + e.message); // Покажет реальную причину
+    }
 }
+
 function copyLink() {
     const link = document.getElementById('sub-link').textContent;
     if (link && !link.includes('Ошибка') && !link.includes('Получение'))
         navigator.clipboard.writeText(link).then(() => tg.showAlert('Скопировано!'));
 }
 
-// Поддержка
+// ===== ПОДДЕРЖКА =====
 async function sendSupport() {
     const subject = document.getElementById('support-subject').value;
     const msg = document.getElementById('support-msg').value;
@@ -100,7 +113,7 @@ async function sendSupport() {
     } catch(e) { tg.showAlert('Ошибка сети'); }
 }
 
-// Промокоды
+// ===== ПРОМОКОДЫ =====
 function openPromoModal() {
     document.getElementById('promo-code-input').value = '';
     document.getElementById('promo-modal').classList.add('open');
@@ -125,7 +138,7 @@ async function activatePromo() {
     } catch(e) { tg.showAlert('Ошибка сети'); }
 }
 
-// Тарифы
+// ===== ТАРИФЫ =====
 function renderUserTariffsList() {
     const discount = appState.user.activeDiscount || 0;
     document.getElementById('user-tariffs-list').innerHTML = appState.tariffs.map(t => {
