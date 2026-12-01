@@ -96,7 +96,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
 
     try:
         async with aiohttp.ClientSession() as session:
-            # 1. Создаем или обновляем (игнорируем 204, так как это успех)
+            # 1. Создаем или обновляем пользователя
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
                 if resp.status in [200, 201, 204]:
                     pass
@@ -109,26 +109,41 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave: {err_text[:100]}"
 
-            # 2. Даем панели время на обработку
             await asyncio.sleep(1.5)
 
-            # 3. Самый надежный способ в v3.0+: получаем весь список и ищем своего
+            # 2. Пробуем получить shortUuid через эндпоинт подписки по username
             short_uuid = None
-            async with session.get(f"{rw_url}/api/users", headers=headers) as resp:
+            async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    # В разных версиях список может лежать в response или в users
-                    users_list = data.get("response", data.get("users", data))
-                    if isinstance(users_list, list):
-                        for u in users_list:
-                            if u.get("username") == username:
-                                short_uuid = u.get("shortUuid")
-                                break
-            
-            if not short_uuid:
-                return None, "Пользователь создан, но shortUuid не найден в списке пользователей"
+                    sub_data = await resp.json()
+                    # В разных версиях ответ может быть вложен в "response"
+                    inner = sub_data.get("response", sub_data)
+                    short_uuid = inner.get("shortUuid")
 
-            # 4. Формируем ссылку
+            # 3. Если не получилось, пробуем эндпоинт пользователя по username
+            if not short_uuid:
+                async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
+                    if resp.status == 200:
+                        user_data = await resp.json()
+                        inner = user_data.get("response", user_data)
+                        short_uuid = inner.get("shortUuid")
+
+            # 4. Если всё ещё нет, пробуем получить список всех пользователей и найти нужного
+            if not short_uuid:
+                async with session.get(f"{rw_url}/api/users", headers=headers) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        users_list = data.get("response", data.get("users", data))
+                        if isinstance(users_list, list):
+                            for u in users_list:
+                                if u.get("username") == username:
+                                    short_uuid = u.get("shortUuid")
+                                    break
+
+            if not short_uuid:
+                return None, "Не удалось найти shortUuid ни через subscriptions, ни через users"
+
+            # 5. Формируем ссылку
             sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
             if not sub_domain.startswith("http"):
                 sub_url = f"https://{sub_domain}/{short_uuid}"
