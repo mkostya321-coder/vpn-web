@@ -1,4 +1,5 @@
 import os
+import asyncio
 import aiohttp
 from fastapi import FastAPI, Depends
 from fastapi.responses import FileResponse
@@ -13,8 +14,6 @@ from typing import List
 
 from database import (init_db, get_db, User, Tariff, WheelItem, 
                        PromoCode, UserPromo, Transaction, Admin, async_session)
-
-# --- 1. НАСТРОЙКА И ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 
 class NoCacheStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
@@ -70,31 +69,20 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННЫЙ ПОЛУЧАТЕЛЬ ДАННЫХ) ---
+# --- ИНТЕГРАЦИЯ С REMNAWAVE ---
 
 async def _fetch_user_data_safe(rw_url, username, headers, session):
-    """Пробует получить данные пользователя или подписки, устойчиво к 204."""
-    # Попытка 1: /api/users/by-username/{username}
     async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200:
-            return await resp.json(), "user"
-        # если 204 - пробуем следующий
-
-    # Попытка 2: /api/subscriptions/by-username/{username}
+        if resp.status == 200: return await resp.json(), "user"
     async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as resp:
-        if resp.status == 200:
-            return await resp.json(), "subscription"
-    
+        if resp.status == 200: return await resp.json(), "subscription"
     return None, None
 
 def _extract_short_uuid(data, source):
-    """Извлекает shortUuid из ответа API (user или subscription)."""
     if not data: return None
     inner = data.get("response", data)
-    if source == "user":
-        return inner.get("shortUuid")
-    elif source == "subscription":
-        # В ответе подписки shortUuid может лежать в разных местах
+    if source == "user": return inner.get("shortUuid")
+    if source == "subscription":
         sub = inner.get("subscription", inner)
         return sub.get("shortUuid")
     return None
@@ -102,61 +90,45 @@ def _extract_short_uuid(data, source):
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
     rw_token = os.getenv("REMNAWAVE_TOKEN")
-    
-    if not rw_url or not rw_token:
-        return None, "В Amvera не заданы переменные REMNAWAVE_URL или REMNAWAVE_TOKEN"
+    if not rw_url or not rw_token: return None, "Нет переменных REMNAWAVE_URL или TOKEN в Amvera"
     
     rw_url = rw_url.rstrip('/')
     headers = {"Authorization": f"Bearer {rw_token}", "Content-Type": "application/json"}
-    
     days = max(1, days)
     expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
     payload = {
-        "username": username,
-        "expireAt": expire_date,
-        "hwidDeviceLimit": devices,
-        "dataLimit": 0,
-        "status": "ACTIVE"
+        "username": username, "expireAt": expire_date,
+        "hwidDeviceLimit": devices, "dataLimit": 0, "status": "ACTIVE"
     }
 
-    async with aiohttp.ClientSession() as session:
-        # Создаем или обновляем
-        async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
-            if resp.status in [200, 201, 204]:
-                # Успех (204 - пустое тело, но пользователь создан)
-                pass
-            elif resp.status == 400:
-                async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
-                    if patch_resp.status not in [200, 201, 204]:
-                        err_text = await patch_resp.text()
-                        return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text}"
-            else:
-                err_text = await resp.text()
-                return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
+                if resp.status in [200, 201, 204]: pass
+                elif resp.status == 400:
+                    async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
+                        if patch_resp.status not in [200, 201, 204]:
+                            err_text = await patch_resp.text()
+                            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:100]}"
+                else:
+                    err_text = await resp.text()
+                    return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:100]}"
 
-        # Даем панели секунду на обработку
-        await asyncio.sleep(1)
+            await asyncio.sleep(1)
+            data, source = await _fetch_user_data_safe(rw_url, username, headers, session)
+            if not data: return None, "Не удалось получить данные (пусто) ни через users, ни через subscriptions"
 
-        # Получаем данные (пробуем user, потом subscription)
-        data, source = await _fetch_user_data_safe(rw_url, username, headers, session)
-        if not data:
-            return None, "Не удалось получить данные пользователя (204/пусто) ни через users, ни через subscriptions"
+            short_uuid = _extract_short_uuid(data, source)
+            if not short_uuid: return None, f"Нет shortUuid в ответе (источник: {source})"
 
-        short_uuid = _extract_short_uuid(data, source)
-        if not short_uuid:
-            return None, f"Данные получены, но shortUuid отсутствует (источник: {source})"
+            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+            sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
+            return sub_url, None
+    except Exception as e:
+        return None, f"Критическая ошибка при запросе к Remnawave: {str(e)}"
 
-        sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-        if not sub_domain.startswith("http"):
-            sub_url = f"https://{sub_domain}/{short_uuid}"
-        else:
-            sub_url = f"{sub_domain}/{short_uuid}"
-        return sub_url, None
-
-
-# --- 3. МОДЕЛИ ЗАПРОСОВ (без изменений) ---
-
+# --- МОДЕЛИ ---
 class UserSync(BaseModel):
     tg_id: int; username: str; nickname: str
 class BalanceUpdate(BaseModel):
@@ -199,16 +171,12 @@ async def add_transaction(db, user_id, amount, type_):
     db.add(Transaction(user_id=user_id, amount=amount, type=type_))
     await db.commit()
 
-# --- 4. ЭНДПОИНТЫ (без изменений, кроме create-vpn) ---
-
+# --- ЭНДПОИНТЫ ---
 @app.post("/api/user/sync")
 async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
-    if not u:
-        u = User(id=data.tg_id, username=data.username, nickname=data.nickname)
-        db.add(u)
-    else:
-        u.username = data.username; u.nickname = data.nickname
+    if not u: u = User(id=data.tg_id, username=data.username, nickname=data.nickname); db.add(u)
+    else: u.username = data.username; u.nickname = data.nickname
     await db.commit()
     return {"ok": True}
 
@@ -219,14 +187,11 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
     now = datetime.now(timezone.utc)
     ap = await db.execute(select(UserPromo).where(UserPromo.user_id == tg_id, UserPromo.expires_at > now))
     active_promo = ap.scalars().first()
-    discount = 0
-    discount_expires = None
+    discount = 0; discount_expires = None
     if active_promo:
         pc = await db.execute(select(PromoCode).where(PromoCode.code == active_promo.promo_code))
         p = pc.scalars().first()
-        if p:
-            discount = p.discount_percent
-            discount_expires = active_promo.expires_at.isoformat() if active_promo.expires_at else None
+        if p: discount = p.discount_percent; discount_expires = active_promo.expires_at.isoformat() if active_promo.expires_at else None
     return {"ok": True, "user": {
         "id": u.id, "username": u.username, "nickname": u.nickname,
         "balance": u.balance, "is_blocked": u.is_blocked,
@@ -234,16 +199,20 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
         "active_fixed_expires": u.active_fixed_expires.isoformat() if u.active_fixed_expires else None,
         "active_fixed_devices": u.active_fixed_devices,
         "last_spin": u.last_spin.isoformat() if u.last_spin else None,
-        "active_discount": discount,
-        "discount_expires": discount_expires
+        "active_discount": discount, "discount_expires": discount_expires
     }}
+
+@app.get("/api/user/{tg_id}/transactions")
+async def get_transactions(tg_id: int, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(Transaction).where(Transaction.user_id == tg_id).order_by(Transaction.created_at.desc()).limit(100))
+    return {"ok": True, "transactions": [
+        {"amount": t.amount, "type": t.type, "created_at": t.created_at.isoformat()} for t in res.scalars().all()
+    ]}
 
 @app.post("/api/user/balance")
 async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
     secret_password = os.getenv("TOPUP_PASSWORD", "portugal102070")
-    if data.password.strip() != secret_password:
-        return {"ok": False, "error": "Неверный пароль для пополнения!"}
-
+    if data.password.strip() != secret_password: return {"ok": False, "error": "Неверный пароль!"}
     u = await db.get(User, data.tg_id)
     if u:
         u.balance += data.amount
@@ -254,9 +223,7 @@ async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)
 @app.post("/api/admin/add_balance")
 async def admin_add_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
-    if u:
-        u.balance += data.amount
-        await add_transaction(db, u.id, data.amount, "admin_add")
+    if u: u.balance += data.amount; await add_transaction(db, u.id, data.amount, "admin_add")
     return {"ok": True, "balance": u.balance if u else 0}
 
 @app.post("/api/admin/set_balance")
@@ -282,13 +249,11 @@ async def buy_tariff(data: FixedTariffBuy, db: AsyncSession = Depends(get_db)):
     if active:
         pc = await db.execute(select(PromoCode).where(PromoCode.code == active.promo_code))
         p = pc.scalars().first()
-        if p and p.discount_percent > 0:
-            price = round(t.price * (1 - p.discount_percent / 100), 1)
+        if p and p.discount_percent > 0: price = round(t.price * (1 - p.discount_percent / 100), 1)
     if u.balance < price: return {"ok": False, "error": "Недостаточно средств"}
     u.balance -= price
     u.active_fixed_expires = datetime.now(timezone.utc) + timedelta(days=t.days)
-    u.active_fixed_desc = t.desc
-    u.active_fixed_devices = t.devices
+    u.active_fixed_desc = t.desc; u.active_fixed_devices = t.devices
     t.sold_count += 1
     await add_transaction(db, u.id, -price, "tariff_buy")
     return {"ok": True, "balance": u.balance}
@@ -321,9 +286,7 @@ async def admin_grant_tariff(data: AdminGrantTariff, db: AsyncSession = Depends(
 @app.post("/api/admin/cancel_tariff")
 async def admin_cancel_tariff(data: AdminResetCooldown, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
-    if u:
-        u.active_fixed_expires = None; u.active_fixed_desc = None; u.active_fixed_devices = None
-        await db.commit()
+    if u: u.active_fixed_expires = None; u.active_fixed_desc = None; u.active_fixed_devices = None; await db.commit()
     return {"ok": True}
 
 @app.post("/api/admin/reset_cooldown")
@@ -334,8 +297,7 @@ async def admin_reset_cooldown(data: AdminResetCooldown, db: AsyncSession = Depe
 
 @app.post("/api/admin/reset_all_cooldowns")
 async def reset_all_cooldowns(db: AsyncSession = Depends(get_db)):
-    await db.execute(update(User).values(last_spin=None))
-    await db.commit()
+    await db.execute(update(User).values(last_spin=None)); await db.commit()
     return {"ok": True}
 
 @app.get("/api/tariffs")
@@ -351,8 +313,7 @@ async def add_tariff(data: TariffCreate, db: AsyncSession = Depends(get_db)):
 
 @app.delete("/api/tariffs/{id}")
 async def delete_tariff(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(Tariff).where(Tariff.id == id))
-    await db.commit()
+    await db.execute(delete(Tariff).where(Tariff.id == id)); await db.commit()
     return {"ok": True}
 
 @app.post("/api/wheel/spin")
@@ -389,8 +350,7 @@ async def add_wheel_item(data: WheelItemCreate, db: AsyncSession = Depends(get_d
 
 @app.delete("/api/wheel_items/{id}")
 async def delete_wheel_item(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(WheelItem).where(WheelItem.id == id))
-    await db.commit()
+    await db.execute(delete(WheelItem).where(WheelItem.id == id)); await db.commit()
     return {"ok": True}
 
 @app.post("/api/wheel_items/order")
@@ -400,40 +360,37 @@ async def update_wheel_order(data: WheelOrderUpdate, db: AsyncSession = Depends(
     await db.commit()
     return {"ok": True}
 
-# --- 5. СОЗДАНИЕ VPN КЛЮЧА (обновлено) ---
-
 @app.post("/api/create-vpn")
 async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db)):
-    user = await db.get(User, req.telegram_id)
-    if not user: return {"ok": False, "error": "Пользователь не найден"}
-    if user.is_blocked: return {"ok": False, "error": "Аккаунт заблокирован"}
+    try:
+        user = await db.get(User, req.telegram_id)
+        if not user: return {"ok": False, "error": "Пользователь не найден"}
+        if user.is_blocked: return {"ok": False, "error": "Аккаунт заблокирован"}
 
-    now = datetime.now(timezone.utc)
-    days_left = 1
-    devices_to_use = 1
+        now = datetime.now(timezone.utc)
+        days_left = 1
+        devices_to_use = 1
 
-    if user.active_fixed_expires:
-        exp = user.active_fixed_expires.replace(tzinfo=timezone.utc) if user.active_fixed_expires.tzinfo is None else user.active_fixed_expires
-        if exp > now:
-            days_left = max(1, (exp - now).days)
-            devices_to_use = user.active_fixed_devices or 1
+        if user.active_fixed_expires:
+            exp = user.active_fixed_expires.replace(tzinfo=timezone.utc) if user.active_fixed_expires.tzinfo is None else user.active_fixed_expires
+            if exp > now:
+                days_left = max(1, (exp - now).days)
+                devices_to_use = user.active_fixed_devices or 1
+            else:
+                return {"ok": False, "error": "Срок действия тарифа истек. Купите новый."}
         else:
-            return {"ok": False, "error": "Срок действия тарифа истек. Купите новый."}
-    else:
-        if user.balance < user.daily_price:
-            return {"ok": False, "error": "Недостаточно средств на балансе."}
-        days_left = int(user.balance // user.daily_price)
-        devices_to_use = req.devices
+            if user.balance < user.daily_price: return {"ok": False, "error": "Недостаточно средств на балансе."}
+            days_left = int(user.balance // user.daily_price)
+            devices_to_use = req.devices
 
-    username = f"tg_{user.id}"
-    sub_url, error_msg = await create_remnawave_user(username, days_left, devices_to_use)
-    
-    if sub_url:
-        return {"ok": True, "subscription_url": sub_url}
-    else:
-        return {"ok": False, "error": error_msg}
-
-# --- 6. ОСТАЛЬНЫЕ ЭНДПОИНТЫ (без изменений) ---
+        username = f"tg_{user.id}"
+        sub_url, error_msg = await create_remnawave_user(username, days_left, devices_to_use)
+        
+        if sub_url: return {"ok": True, "subscription_url": sub_url}
+        else: return {"ok": False, "error": error_msg}
+    except Exception as e:
+        print(f"ОШИБКА В /api/create-vpn: {e}")
+        return {"ok": False, "error": f"Внутренняя ошибка: {str(e)}"}
 
 @app.post("/api/support")
 async def send_support(req: SupportRequest):
@@ -458,24 +415,18 @@ async def activate_promo(data: PromoActivate, db: AsyncSession = Depends(get_db)
     last_used = last.scalar()
     if last_used:
         diff = (datetime.now(timezone.utc) - last_used.replace(tzinfo=timezone.utc)).total_seconds()
-        if diff < 86400:
-            hours = int((86400 - diff) / 3600)
-            return {"ok": False, "error": f"Следующий промокод через {hours}ч"}
+        if diff < 86400: return {"ok": False, "error": f"Следующий промокод через {int((86400 - diff) / 3600)}ч"}
     check = await db.execute(select(UserPromo).where(UserPromo.user_id == u.id, UserPromo.promo_code == code_upper))
     if check.scalars().first(): return {"ok": False, "error": "Вы уже использовали этот промокод"}
     pc = await db.execute(select(PromoCode).where(PromoCode.code == code_upper, PromoCode.is_active == True))
     p = pc.scalars().first()
     if not p: return {"ok": False, "error": "Промокод не найден"}
-    if p.usage_limit > 0 and p.used_count >= p.usage_limit:
-        return {"ok": False, "error": "Промокод недействителен"}
+    if p.usage_limit > 0 and p.used_count >= p.usage_limit: return {"ok": False, "error": "Промокод недействителен"}
     expires = None
     if p.valid_days > 0: expires = datetime.now(timezone.utc) + timedelta(days=p.valid_days)
     db.add(UserPromo(user_id=u.id, promo_code=code_upper, expires_at=expires))
-    if p.balance_bonus > 0:
-        u.balance += p.balance_bonus
-        await add_transaction(db, u.id, p.balance_bonus, "promo_bonus")
-    if p.discount_percent > 0:
-        await add_transaction(db, u.id, 0, f"promo_discount_{p.discount_percent}")
+    if p.balance_bonus > 0: u.balance += p.balance_bonus; await add_transaction(db, u.id, p.balance_bonus, "promo_bonus")
+    if p.discount_percent > 0: await add_transaction(db, u.id, 0, f"promo_discount_{p.discount_percent}")
     p.used_count += 1
     await db.commit()
     return {"ok": True, "message": "Промокод активирован!"}
@@ -490,29 +441,23 @@ async def create_promo(data: PromoCreate, db: AsyncSession = Depends(get_db)):
     code_up = data.code.strip().upper()
     check = await db.execute(select(PromoCode).where(PromoCode.code == code_up))
     if check.scalars().first(): return {"ok": False, "error": "Код уже существует"}
-    db.add(PromoCode(code=code_up, discount_percent=data.discount_percent, balance_bonus=data.balance_bonus,
-                     usage_limit=data.usage_limit, valid_days=data.valid_days))
+    db.add(PromoCode(code=code_up, discount_percent=data.discount_percent, balance_bonus=data.balance_bonus, usage_limit=data.usage_limit, valid_days=data.valid_days))
     await db.commit()
     return {"ok": True}
 
 @app.delete("/api/admin/promos/{id}")
 async def delete_promo(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(PromoCode).where(PromoCode.id == id))
-    await db.commit()
+    await db.execute(delete(PromoCode).where(PromoCode.id == id)); await db.commit()
     return {"ok": True}
 
 @app.get("/api/admin/user_promos/{tg_id}")
 async def get_user_promos(tg_id: int, db: AsyncSession = Depends(get_db)):
     res = await db.execute(select(UserPromo).where(UserPromo.user_id == tg_id))
-    return {"ok": True, "user_promos": [
-        {"id": up.id, "promo_code": up.promo_code,
-         "expires_at": up.expires_at.isoformat() if up.expires_at else None} for up in res.scalars().all()
-    ]}
+    return {"ok": True, "user_promos": [{"id": up.id, "promo_code": up.promo_code, "expires_at": up.expires_at.isoformat() if up.expires_at else None} for up in res.scalars().all()]}
 
 @app.delete("/api/admin/user_promos/{id}")
 async def remove_user_promo(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(UserPromo).where(UserPromo.id == id))
-    await db.commit()
+    await db.execute(delete(UserPromo).where(UserPromo.id == id)); await db.commit()
     return {"ok": True}
 
 @app.get("/api/owner/check/{tg_id}")
@@ -522,11 +467,7 @@ async def check_owner(tg_id: int):
 @app.post("/api/admin/login")
 async def admin_login(data: AdminLoginRequest, db: AsyncSession = Depends(get_db)):
     tg_username_clean = data.tg_username.lstrip('@').lower()
-    res = await db.execute(select(Admin).where(
-        Admin.tg_username == tg_username_clean,
-        Admin.login == data.login.strip(),
-        Admin.password == data.password.strip()
-    ))
+    res = await db.execute(select(Admin).where(Admin.tg_username == tg_username_clean, Admin.login == data.login.strip(), Admin.password == data.password.strip()))
     admin = res.scalars().first()
     if not admin: return {"ok": False, "error": "Неверный логин, пароль или username"}
     return {"ok": True, "name": admin.name}
@@ -535,10 +476,7 @@ async def admin_login(data: AdminLoginRequest, db: AsyncSession = Depends(get_db
 async def list_admins(requester_id: int, db: AsyncSession = Depends(get_db)):
     if not is_owner(requester_id): return {"ok": False, "error": "Доступ запрещен"}
     res = await db.execute(select(Admin))
-    return {"ok": True, "admins": [
-        {"id": a.id, "name": a.name, "tg_username": a.tg_username, "login": a.login, "password": a.password}
-        for a in res.scalars().all()
-    ]}
+    return {"ok": True, "admins": [{"id": a.id, "name": a.name, "tg_username": a.tg_username, "login": a.login, "password": a.password} for a in res.scalars().all()]}
 
 @app.post("/api/admin/create")
 async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_db)):
@@ -553,6 +491,5 @@ async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_
 @app.delete("/api/admin/{admin_id}")
 async def delete_admin(admin_id: int, requester_id: int, db: AsyncSession = Depends(get_db)):
     if not is_owner(requester_id): return {"ok": False, "error": "Доступ запрещен"}
-    await db.execute(delete(Admin).where(Admin.id == admin_id))
-    await db.commit()
+    await db.execute(delete(Admin).where(Admin.id == admin_id)); await db.commit()
     return {"ok": True}
