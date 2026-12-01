@@ -71,7 +71,7 @@ app.mount("/static", NoCacheStaticFiles(directory="static"), name="static")
 async def root():
     return FileResponse("static/index.html", headers={"Cache-Control": "no-cache"})
 
-# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (СУПЕР-НАДЕЖНЫЙ ПОИСК) ---
+# --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННАЯ ЛОГИКА ДЛЯ 3.0+) ---
 
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
@@ -100,34 +100,50 @@ async def create_remnawave_user(username: str, days: int, devices: int):
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
                 if resp.status in [200, 201, 204]:
                     pass
-                elif resp.status == 400: # Пользователь уже есть, обновляем
+                elif resp.status == 400:
                     async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
                         if patch_resp.status not in [200, 201, 204]:
                             err_text = await patch_resp.text()
-                            return None, f"Ошибка обновления: {err_text[:100]}"
+                            return None, f"Ошибка обновления Remnawave: {err_text[:100]}"
                 else:
                     err_text = await resp.text()
-                    return None, f"Ошибка создания: {err_text[:100]}"
+                    return None, f"Ошибка создания Remnawave: {err_text[:100]}"
 
-            await asyncio.sleep(1)
+            await asyncio.sleep(1.5)
 
-            # 2. ПРЯМОЙ ЗАПРОС ПОДПИСКИ ПО USERNAME (самый надежный способ)
-            async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as sub_resp:
+            # 2. Получаем список пользователей и ищем нужного по username
+            user_id = None
+            async with session.get(f"{rw_url}/api/users", headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    users_list = data.get("response", data.get("users", data))
+                    if isinstance(users_list, list):
+                        for u in users_list:
+                            if u.get("username") == username:
+                                user_id = u.get("id")
+                                break
+            
+            if not user_id:
+                return None, "Пользователь создан, но не найден в списке (не удалось получить ID)"
+
+            # 3. Запрашиваем подписку по числовому ID
+            short_uuid = None
+            async with session.get(f"{rw_url}/api/subscriptions/by-id/{user_id}", headers=headers) as sub_resp:
                 if sub_resp.status == 200:
                     sub_data = await sub_resp.json()
-                    # В версии 3.0+ ответ может быть вложен в "response"
                     inner = sub_data.get("response", sub_data)
                     short_uuid = inner.get("shortUuid")
-                    
-                    if short_uuid:
-                        sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-                        sub_url = f"https://{sub_domain}/{short_uuid}" if not sub_domain.startswith("http") else f"{sub_domain}/{short_uuid}"
-                        return sub_url, None
-                    else:
-                        return None, f"Ответ получен, но поля 'shortUuid' нет: {sub_data}"
-                else:
-                    err_text = await sub_resp.text()
-                    return None, f"Ошибка запроса подписки (Код {sub_resp.status}): {err_text[:100]}"
+
+            if not short_uuid:
+                return None, "Подписка найдена, но shortUuid отсутствует"
+
+            # 4. Формируем ссылку
+            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+            if not sub_domain.startswith("http"):
+                sub_url = f"https://{sub_domain}/{short_uuid}"
+            else:
+                sub_url = f"{sub_domain}/{short_uuid}"
+            return sub_url, None
 
     except Exception as e:
         return None, f"Критическая ошибка: {str(e)}"
