@@ -115,19 +115,22 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     if not short_uuid:
                         return None, f"Пользователь создан, но в ответе нет shortUuid: {user_data}"
                 elif resp.status == 400:
-                    async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
-                        if patch_resp.status in [200, 201, 204]:
-                            async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as user_resp:
-                                if user_resp.status == 200:
-                                    updated_user_data = await user_resp.json()
-                                    inner = updated_user_data.get("response", updated_user_data)
-                                    short_uuid = inner.get("shortUuid")
-                                else:
-                                    err = await user_resp.text()
-                                    return None, f"Не удалось получить данные пользователя (Код {user_resp.status}): {err[:200]}"
-                        else:
-                            err_text = await patch_resp.text()
-                            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
+    patch_payload = payload.copy()
+    patch_payload["username"] = username
+    async with session.patch(f"{rw_url}/api/users", json=patch_payload, headers=headers) as patch_resp:
+        if patch_resp.status in [200, 201, 204]:
+            # После обновления получаем данные пользователя, чтобы извлечь shortUuid
+            async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as user_resp:
+                if user_resp.status == 200:
+                    updated_user_data = await user_resp.json()
+                    inner = updated_user_data.get("response", updated_user_data)
+                    short_uuid = inner.get("shortUuid")
+                else:
+                    err = await user_resp.text()
+                    return None, f"Не удалось получить данные пользователя (Код {user_resp.status}): {err[:200]}"
+        else:
+            err_text = await patch_resp.text()
+            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
                 else:
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:200]}"
