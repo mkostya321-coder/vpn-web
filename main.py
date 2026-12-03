@@ -111,43 +111,30 @@ async def create_remnawave_user(username: str, days: int, devices: int):
 
             await asyncio.sleep(1.5) # Даем панели время на обработку
 
-            # 2. Получаем пользователя напрямую по username
-            user_data = None
-            async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
-                if resp.status == 200:
-                    user_data = await resp.json()
-                    # В версии 3.0+ ответ может быть вложен в "response"
-                    user_data = user_data.get("response", user_data)
-            
-            if not user_data:
-                return None, "Пользователь создан, но эндпоинт /api/users/by-username не вернул данные"
-            
-            user_id = user_data.get("id") # Извлекаем числовой ID
-            if not user_id:
-                return None, f"Пользователь найден, но поле 'id' отсутствует. Ответ: {str(user_data)[:100]}"
-
-            # 3. Запрашиваем подписку по числовому ID
-            short_uuid = None
-            async with session.get(f"{rw_url}/api/subscriptions/by-id/{user_id}", headers=headers) as sub_resp:
+            # 2. Получаем подписку напрямую по username
+            async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as sub_resp:
                 if sub_resp.status == 200:
                     sub_data = await sub_resp.json()
+                    # В версии 3.0+ ответ может быть вложен в "response"
                     inner = sub_data.get("response", sub_data)
                     short_uuid = inner.get("shortUuid")
-
-            if not short_uuid:
-                return None, "Подписка найдена, но shortUuid отсутствует"
-
-            # 4. Формируем ссылку
-            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-            if not sub_domain.startswith("http"):
-                sub_url = f"https://{sub_domain}/{short_uuid}"
-            else:
-                sub_url = f"{sub_domain}/{short_uuid}"
-            return sub_url, None
+                    
+                    if not short_uuid:
+                        return None, f"Ответ получен, но поля 'shortUuid' нет: {sub_data}"
+                    
+                    # 3. Формируем ссылку
+                    sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+                    if not sub_domain.startswith("http"):
+                        sub_url = f"https://{sub_domain}/{short_uuid}"
+                    else:
+                        sub_url = f"{sub_domain}/{short_uuid}"
+                    return sub_url, None
+                else:
+                    err_text = await sub_resp.text()
+                    return None, f"Ошибка запроса подписки (Код {sub_resp.status}): {err_text[:100]}"
 
     except Exception as e:
         return None, f"Критическая ошибка: {str(e)}"
-
 # --- 3. МОДЕЛИ ЗАПРОСОВ ---
 
 class UserSync(BaseModel):
