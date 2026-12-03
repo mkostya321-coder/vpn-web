@@ -81,7 +81,13 @@ async def create_remnawave_user(username: str, days: int, devices: int):
         return None, "В Amvera не заданы переменные REMNAWAVE_URL или REMNAWAVE_TOKEN"
     
     rw_url = rw_url.rstrip('/')
-    headers = {"Authorization": f"Bearer {rw_token}", "Content-Type": "application/json"}
+    caddy_api_key = os.getenv("REMNAWAVE_API_KEY")
+headers = {
+    "Authorization": f"Bearer {rw_token}",
+    "Content-Type": "application/json"
+}
+if caddy_api_key:
+    headers["X-Api-Key"] = caddy_api_key
     
     days = max(1, days)
     expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
