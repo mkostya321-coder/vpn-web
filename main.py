@@ -95,6 +95,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
     days = max(1, days)
     expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
+    # Базовый payload для создания
     payload = {
         "username": username,
         "expireAt": expire_date,
@@ -114,27 +115,28 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     if not short_uuid:
                         return None, f"Пользователь создан, но в ответе нет shortUuid: {user_data}"
                 
-                # 2. Если пользователь уже есть (400 Bad Request), обновляем его
+                # 2. Если пользователь уже существует (400), обновляем его
                 elif resp.status == 400:
-                    # Сначала получаем данные пользователя, чтобы узнать его ID и shortUuid
+                    # Отправляем PATCH на общий эндпоинт, передавая username в теле
+                    patch_payload = payload.copy()
+                    patch_payload["username"] = username
+                    
+                    async with session.patch(f"{rw_url}/api/users", json=patch_payload, headers=headers) as patch_resp:
+                        if patch_resp.status not in [200, 201, 204]:
+                            err_text = await patch_resp.text()
+                            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
+                    
+                    # После успешного обновления нужно получить shortUuid
                     async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
                         if get_resp.status == 200:
                             user_data = await get_resp.json()
                             inner = user_data.get("response", user_data)
-                            user_id = inner.get("id")
                             short_uuid = inner.get("shortUuid")
-                            
-                            # Если нашли ID, обновляем срок действия и лимит устройств
-                            if user_id:
-                                async with session.patch(f"{rw_url}/api/users/{user_id}", json=payload, headers=headers) as patch_resp:
-                                    if patch_resp.status not in [200, 201, 204]:
-                                        err_text = await patch_resp.text()
-                                        return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
                         else:
                             err_text = await get_resp.text()
-                            return None, f"Не удалось получить данные существующего пользователя (Код {get_resp.status}): {err_text[:200]}"
+                            return None, f"Не удалось получить данные пользователя (Код {get_resp.status}): {err_text[:200]}"
                 
-                # 3. Любые другие ошибки при создании
+                # 3. Другие ошибки при создании
                 else:
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:200]}"
