@@ -83,7 +83,6 @@ async def create_remnawave_user(username: str, days: int, devices: int):
 
     rw_url = rw_url.rstrip('/')
 
-    # Формируем заголовки: токен, тип контента, ключ Caddy (если есть) и прокси-заголовки
     headers = {
         "Authorization": f"Bearer {rw_token}",
         "Content-Type": "application/json",
@@ -106,7 +105,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
 
     try:
         async with aiohttp.ClientSession() as session:
-            # 1. Создаем или обновляем пользователя
+            # 1. Пытаемся создать нового пользователя
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
                 if resp.status in [200, 201]:
                     user_data = await resp.json()
@@ -114,23 +113,28 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     short_uuid = inner.get("shortUuid")
                     if not short_uuid:
                         return None, f"Пользователь создан, но в ответе нет shortUuid: {user_data}"
+                
+                # 2. Если пользователь уже есть (400 Bad Request), обновляем его
                 elif resp.status == 400:
-    patch_payload = payload.copy()
-    patch_payload["username"] = username
-    async with session.patch(f"{rw_url}/api/users", json=patch_payload, headers=headers) as patch_resp:
-        if patch_resp.status in [200, 201, 204]:
-            # После обновления получаем данные пользователя, чтобы извлечь shortUuid
-            async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as user_resp:
-                if user_resp.status == 200:
-                    updated_user_data = await user_resp.json()
-                    inner = updated_user_data.get("response", updated_user_data)
-                    short_uuid = inner.get("shortUuid")
-                else:
-                    err = await user_resp.text()
-                    return None, f"Не удалось получить данные пользователя (Код {user_resp.status}): {err[:200]}"
-        else:
-            err_text = await patch_resp.text()
-            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
+                    # Сначала получаем данные пользователя, чтобы узнать его ID и shortUuid
+                    async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
+                        if get_resp.status == 200:
+                            user_data = await get_resp.json()
+                            inner = user_data.get("response", user_data)
+                            user_id = inner.get("id")
+                            short_uuid = inner.get("shortUuid")
+                            
+                            # Если нашли ID, обновляем срок действия и лимит устройств
+                            if user_id:
+                                async with session.patch(f"{rw_url}/api/users/{user_id}", json=payload, headers=headers) as patch_resp:
+                                    if patch_resp.status not in [200, 201, 204]:
+                                        err_text = await patch_resp.text()
+                                        return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
+                        else:
+                            err_text = await get_resp.text()
+                            return None, f"Не удалось получить данные существующего пользователя (Код {get_resp.status}): {err_text[:200]}"
+                
+                # 3. Любые другие ошибки при создании
                 else:
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:200]}"
@@ -138,6 +142,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
             if not short_uuid:
                 return None, "Не удалось получить shortUuid пользователя."
 
+            # 4. Формируем ссылку
             sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
             if not sub_domain.startswith("http"):
                 sub_url = f"https://{sub_domain}/{short_uuid}"
