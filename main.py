@@ -76,19 +76,20 @@ async def root():
 async def create_remnawave_user(username: str, days: int, devices: int):
     rw_url = os.getenv("REMNAWAVE_URL")
     rw_token = os.getenv("REMNAWAVE_TOKEN")
-    
+    caddy_api_key = os.getenv("REMNAWAVE_API_KEY")
+
     if not rw_url or not rw_token:
         return None, "В Amvera не заданы переменные REMNAWAVE_URL или REMNAWAVE_TOKEN"
-    
+
     rw_url = rw_url.rstrip('/')
-    caddy_api_key = os.getenv("REMNAWAVE_API_KEY")
-headers = {
-    "Authorization": f"Bearer {rw_token}",
-    "Content-Type": "application/json"
-}
-if caddy_api_key:
-    headers["X-Api-Key"] = caddy_api_key
-    
+
+    headers = {
+        "Authorization": f"Bearer {rw_token}",
+        "Content-Type": "application/json"
+    }
+    if caddy_api_key:
+        headers["X-Api-Key"] = caddy_api_key
+
     days = max(1, days)
     expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
@@ -105,46 +106,32 @@ if caddy_api_key:
             # 1. Создаем или обновляем пользователя
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
                 if resp.status in [200, 201]:
-                    # Успешное создание — сразу берем данные из ответа
                     user_data = await resp.json()
-                    # В ответе на создание пользователя обычно есть shortUuid
-                    short_uuid = user_data.get("shortUuid")
+                    inner = user_data.get("response", user_data)
+                    short_uuid = inner.get("shortUuid")
                     if not short_uuid:
-                        # Если вдруг shortUuid нет в корне, проверяем вложенность "response"
-                        inner = user_data.get("response", user_data)
-                        short_uuid = inner.get("shortUuid")
-                    
-                    if not short_uuid:
-                        return None, "Пользователь создан, но в ответе отсутствует shortUuid."
-                        
+                        return None, f"Пользователь создан, но в ответе нет shortUuid: {user_data}"
                 elif resp.status == 400:
-                    # Пользователь уже существует — обновляем
                     async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
                         if patch_resp.status in [200, 201, 204]:
-                            # После обновления нам всё равно нужен shortUuid.
-                            # Его можно получить, запросив пользователя по username.
-                            # Этот эндпоинт, в отличие от подписки, обычно остается доступным.
                             async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as user_resp:
                                 if user_resp.status == 200:
                                     updated_user_data = await user_resp.json()
                                     inner = updated_user_data.get("response", updated_user_data)
                                     short_uuid = inner.get("shortUuid")
                                 else:
-                                    return None, f"Не удалось получить данные пользователя после обновления (Код {user_resp.status})"
+                                    err = await user_resp.text()
+                                    return None, f"Не удалось получить данные пользователя (Код {user_resp.status}): {err[:200]}"
                         else:
                             err_text = await patch_resp.text()
-                            return None, f"Ошибка обновления Remnawave: {err_text[:100]}"
+                            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
                 else:
                     err_text = await resp.text()
-                    print(f"DEBUG Remnawave response: Status={resp.status}, Body={err_text}")
-                    return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
+                    return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:200]}"
 
-
-            # 2. Если shortUuid так и не был получен — это ошибка
             if not short_uuid:
                 return None, "Не удалось получить shortUuid пользователя."
 
-            # 3. Формируем ссылку
             sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
             if not sub_domain.startswith("http"):
                 sub_url = f"https://{sub_domain}/{short_uuid}"
