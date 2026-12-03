@@ -83,9 +83,12 @@ async def create_remnawave_user(username: str, days: int, devices: int):
 
     rw_url = rw_url.rstrip('/')
 
+    # Формируем заголовки: токен, тип контента, ключ Caddy (если есть) и прокси-заголовки
     headers = {
         "Authorization": f"Bearer {rw_token}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "x-forwarded-for": "127.0.0.1",
+        "x-forwarded-proto": "https"
     }
     if caddy_api_key:
         headers["X-Api-Key"] = caddy_api_key
