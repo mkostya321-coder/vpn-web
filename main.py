@@ -109,22 +109,22 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave: {err_text[:100]}"
 
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.5) # Даем панели время на обработку
 
-            # 2. Получаем список пользователей и ищем нужного по username
-            user_id = None
-            async with session.get(f"{rw_url}/api/users", headers=headers) as resp:
+            # 2. Получаем пользователя напрямую по username
+            user_data = None
+            async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    users_list = data.get("response", data.get("users", data))
-                    if isinstance(users_list, list):
-                        for u in users_list:
-                            if u.get("username") == username:
-                                user_id = u.get("id")
-                                break
+                    user_data = await resp.json()
+                    # В версии 3.0+ ответ может быть вложен в "response"
+                    user_data = user_data.get("response", user_data)
             
+            if not user_data:
+                return None, "Пользователь создан, но эндпоинт /api/users/by-username не вернул данные"
+            
+            user_id = user_data.get("id") # Извлекаем числовой ID
             if not user_id:
-                return None, "Пользователь создан, но не найден в списке (не удалось получить ID)"
+                return None, f"Пользователь найден, но поле 'id' отсутствует. Ответ: {str(user_data)[:100]}"
 
             # 3. Запрашиваем подписку по числовому ID
             short_uuid = None
