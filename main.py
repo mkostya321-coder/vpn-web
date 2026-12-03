@@ -130,7 +130,9 @@ async def create_remnawave_user(username: str, days: int, devices: int):
                             return None, f"Ошибка обновления Remnawave: {err_text[:100]}"
                 else:
                     err_text = await resp.text()
-                    return None, f"Ошибка создания Remnawave: {err_text[:100]}"
+                    print(f"DEBUG Remnawave response: Status={resp.status}, Body={err_text}")
+                    return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text}"
+
 
             # 2. Если shortUuid так и не был получен — это ошибка
             if not short_uuid:
