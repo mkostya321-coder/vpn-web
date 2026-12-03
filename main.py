@@ -98,40 +98,51 @@ async def create_remnawave_user(username: str, days: int, devices: int):
         async with aiohttp.ClientSession() as session:
             # 1. Создаем или обновляем пользователя
             async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
-                if resp.status in [200, 201, 204]:
-                    pass
+                if resp.status in [200, 201]:
+                    # Успешное создание — сразу берем данные из ответа
+                    user_data = await resp.json()
+                    # В ответе на создание пользователя обычно есть shortUuid
+                    short_uuid = user_data.get("shortUuid")
+                    if not short_uuid:
+                        # Если вдруг shortUuid нет в корне, проверяем вложенность "response"
+                        inner = user_data.get("response", user_data)
+                        short_uuid = inner.get("shortUuid")
+                    
+                    if not short_uuid:
+                        return None, "Пользователь создан, но в ответе отсутствует shortUuid."
+                        
                 elif resp.status == 400:
+                    # Пользователь уже существует — обновляем
                     async with session.patch(f"{rw_url}/api/users/{username}", json=payload, headers=headers) as patch_resp:
-                        if patch_resp.status not in [200, 201, 204]:
+                        if patch_resp.status in [200, 201, 204]:
+                            # После обновления нам всё равно нужен shortUuid.
+                            # Его можно получить, запросив пользователя по username.
+                            # Этот эндпоинт, в отличие от подписки, обычно остается доступным.
+                            async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as user_resp:
+                                if user_resp.status == 200:
+                                    updated_user_data = await user_resp.json()
+                                    inner = updated_user_data.get("response", updated_user_data)
+                                    short_uuid = inner.get("shortUuid")
+                                else:
+                                    return None, f"Не удалось получить данные пользователя после обновления (Код {user_resp.status})"
+                        else:
                             err_text = await patch_resp.text()
                             return None, f"Ошибка обновления Remnawave: {err_text[:100]}"
                 else:
                     err_text = await resp.text()
                     return None, f"Ошибка создания Remnawave: {err_text[:100]}"
 
-            await asyncio.sleep(1.5) # Даем панели время на обработку
+            # 2. Если shortUuid так и не был получен — это ошибка
+            if not short_uuid:
+                return None, "Не удалось получить shortUuid пользователя."
 
-            # 2. Получаем подписку напрямую по username
-            async with session.get(f"{rw_url}/api/subscriptions/by-username/{username}", headers=headers) as sub_resp:
-                if sub_resp.status == 200:
-                    sub_data = await sub_resp.json()
-                    # В версии 3.0+ ответ может быть вложен в "response"
-                    inner = sub_data.get("response", sub_data)
-                    short_uuid = inner.get("shortUuid")
-                    
-                    if not short_uuid:
-                        return None, f"Ответ получен, но поля 'shortUuid' нет: {sub_data}"
-                    
-                    # 3. Формируем ссылку
-                    sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-                    if not sub_domain.startswith("http"):
-                        sub_url = f"https://{sub_domain}/{short_uuid}"
-                    else:
-                        sub_url = f"{sub_domain}/{short_uuid}"
-                    return sub_url, None
-                else:
-                    err_text = await sub_resp.text()
-                    return None, f"Ошибка запроса подписки (Код {sub_resp.status}): {err_text[:100]}"
+            # 3. Формируем ссылку
+            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
+            if not sub_domain.startswith("http"):
+                sub_url = f"https://{sub_domain}/{short_uuid}"
+            else:
+                sub_url = f"{sub_domain}/{short_uuid}"
+            return sub_url, None
 
     except Exception as e:
         return None, f"Критическая ошибка: {str(e)}"
