@@ -48,11 +48,12 @@ document.getElementById('welcome-message').innerHTML = `Привет, <b>${appSt
 
 async function loadInitialData() {
     try {
-        await fetch('/api/user/sync', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
+        const syncResponse = await fetch('/api/user/sync', {
+            method: 'POST', headers: {'Content-Type': 'application/json', 'X-Telegram-Init-Data': tg.initData},
             body: JSON.stringify({tg_id: appState.user.tg_id, username: appState.user.tg_username, nickname: appState.user.nickname})
         });
 
+        if (!syncResponse.ok) throw new Error("Telegram authorization failed");
         const ownerRes = await fetch(`/api/owner/check/${appState.user.tg_id}`);
         const ownerData = await ownerRes.json();
         if (ownerData.ok) appState.isOwner = ownerData.is_owner;
