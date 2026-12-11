@@ -1,5 +1,7 @@
 function handleAdminAuthClick() {
     if (appState.isAdmin) {
+        fetch('/api/admin/logout', {method:'POST'}).catch(console.error);
+        ncAdminSession = '';
         appState.isAdmin = false;
         document.getElementById('admin-menu').style.display = 'none';
         document.getElementById('admin-auth-btn').innerHTML = '⚙️ Войти в АдмПрофиль';
@@ -33,6 +35,7 @@ async function checkAdminLogin() {
         });
         const data = await res.json();
         if (data.ok) {
+            ncAdminSession = data.session;
             appState.isAdmin = true;
             document.getElementById('admin-menu').style.display = 'block';
             document.getElementById('admin-auth-btn').innerHTML = '🚪 Выйти из АдмПрофиль';
@@ -371,7 +374,7 @@ async function fetchAdminList() {
                 <div style="flex:1;">
                     <div style="font-weight:bold;">${a.name}</div>
                     <div style="font-size:12px; color:var(--text-muted);">
-                        @${a.tg_username} | Логин: <b>${a.login}</b> | Пароль: <b>${a.password}</b>
+                        @${a.tg_username} | Логин: <b>${a.login}</b>
                     </div>
                 </div>
                 <button class="btn btn-danger" style="width:auto; padding:5px 10px; font-size:12px;" onclick="deleteAdminById(${a.id})">Удалить</button>
