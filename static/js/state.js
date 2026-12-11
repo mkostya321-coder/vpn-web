@@ -1,6 +1,18 @@
 const tg = Telegram.WebApp;
 tg.ready();
 tg.expand();
+let ncAdminSession = '';
+const ncOriginalFetch = window.fetch.bind(window);
+window.fetch = function(input, options = {}) {
+    const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+    if (url.origin === location.origin && url.pathname.startsWith('/api/')) {
+        const headers = new Headers(options.headers || (input instanceof Request ? input.headers : undefined));
+        headers.set('X-Telegram-Init-Data', tg.initData);
+        if (ncAdminSession) headers.set('X-NC-Admin-Session', ncAdminSession);
+        options = {...options, headers};
+    }
+    return ncOriginalFetch(input, options);
+};
 
 const savedNickname = localStorage.getItem('nc_vpn_nickname');
 const tgFirstName = tg.initDataUnsafe?.user?.first_name || 'User';
@@ -44,7 +56,7 @@ let appState = {
     isGambling: false
 };
 
-document.getElementById('welcome-message').innerHTML = `Привет, <b>${appState.user.nickname}</b>!<br>Рады видеть тебя в NC VPN.`;
+document.getElementById('welcome-message').textContent = `Привет, ${appState.user.nickname}! Рады видеть тебя в NC VPN.`;
 
 async function loadInitialData() {
     try {
