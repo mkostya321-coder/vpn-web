@@ -57,130 +57,94 @@ setInterval(updateCooldownUI, 1000);
 
 let currentRotation = 0;
 
+let pendingWheel = null;
+let wheelBusy = false;
+async function wheelApi(path, body) {
+    const response = await fetch('/api/wheel/' + path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tg_id:appState.user.tg_id,...body})} : {});
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.error || 'Ошибка сервера');
+    return data;
+}
+function showPending(p) {
+    pendingWheel = p;
+    if (!p) return;
+    appState.currentPendingWin = p.amount;
+    appState.upgradeLevel = p.level;
+    document.getElementById('win-amount').textContent = p.amount + ' ₽';
+    document.getElementById('gamble-modal').classList.add('open');
+}
+async function restoreWheel() {
+    if (wheelBusy || appState.isSpinning || !appState.user.tg_id) return;
+    try {
+        const d = await wheelApi('status');
+        if (wheelBusy || appState.isSpinning) return;
+        appState.user.lastSpin = d.last_spin ? Date.parse(d.last_spin) : 0;
+        if (d.pending && !pendingWheel) showPending(d.pending);
+        updateCooldownUI();
+    } catch(e) { console.warn(e); }
+}
+setTimeout(restoreWheel, 2500);
 async function spinWheel() {
-    // Если уже крутится или колесо выключено — игнорируем клик
-    if (!appState.wheelEnabled || appState.wheelItems.length === 0 || appState.isSpinning) return;
-    
-    // СРАЗУ включаем кулдаун и блокируем кнопку
-    appState.isSpinning = true; 
-    appState.user.lastSpin = Date.now();
-    localStorage.setItem('nc_vpn_lastSpin', appState.user.lastSpin);
-
+    if (!appState.wheelEnabled || appState.isSpinning || wheelBusy) return;
+    wheelBusy = true; appState.isSpinning = true;
     const btn = document.getElementById('spin-btn');
-    btn.disabled = true; 
-    btn.textContent = 'Крутится...';
-    
-    const winIndex = Math.floor(Math.random() * appState.wheelItems.length);
-    const prize = appState.wheelItems[winIndex];
-
-    const anglePerItem = 360 / appState.wheelItems.length;
-    const sliceCenter = (winIndex * anglePerItem) + (anglePerItem / 2);
-    let targetAngle = 270 - sliceCenter;
-    const currentMod = currentRotation % 360;
-    let degreesToAdd = targetAngle - currentMod;
-    if (degreesToAdd < 0) degreesToAdd += 360;
-
-    currentRotation += (5 * 360) + degreesToAdd;
-    canvas.style.transform = `rotate(${currentRotation}deg)`;
-
-    setTimeout(async () => {
-        // Анимация закончилась, снимаем флаг блокировки
-        appState.isSpinning = false; 
-        updateCooldownUI(); // Принудительно меняем текст на "Кулдаун"
-
-        const isOther = prize.prize_type === 'other';
-        const prizeValue = isOther ? 0 : prize.value;
-
-        await fetch('/api/wheel/spin', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ tg_id: appState.user.tg_id, prize_value: prizeValue, prize_label: prize.label, is_other_prize: isOther })
-        });
-
-        if (isOther) {
-            tg.showAlert(`🎉 <b>ПОЗДРАВЛЯЕМ! ВЫ ВЫИГРАЛИ ПРИЗ!</b> 🎉\n\n🏆 Приз: ${prize.label}\n\nВыигрыш вы получите в течение 48 часов. Возможны уточнения от администратора, ожидайте!`);
-            recordWheelToHistory(`Приз: ${prize.label}`);
-        } else if (prize.value > 0) {
-            appState.currentPendingWin = prize.value;
-            appState.upgradeLevel = 0; 
-            document.getElementById('win-amount').textContent = prize.value + ' ₽';
-            document.getElementById('gamble-modal').classList.add('open');
-        } else {
-            tg.showAlert('Lose! В следующий раз повезет.');
-            recordWheelToHistory('Lose');
-        }
-    }, 7000);
+    btn.disabled = true; btn.textContent = 'Крутится...';
+    try {
+        const d = await wheelApi('spin', {});
+        appState.user.lastSpin = Date.parse(d.last_spin);
+        appState.wheelItems = d.items; drawWheel();
+        const prize = d.items[d.index];
+        const slice = 360 / d.items.length;
+        const target = 270 - (d.index + 0.5) * slice;
+        currentRotation += 1800 + ((target - currentRotation % 360 + 720) % 360);
+        canvas.style.transform = `rotate(${currentRotation}deg)`;
+        await new Promise(r=>setTimeout(r,7000));
+        if (d.pending) showPending(d.pending);
+        else if (prize.prize_type === 'other') { tg.showAlert('Вы выиграли: ' + prize.label + '. Ожидайте выдачу.'); recordWheelToHistory(prize.label); }
+        else { tg.showAlert('В следующий раз повезёт!'); recordWheelToHistory('Lose'); }
+    } catch(e) { tg.showAlert(e.message); }
+    finally { wheelBusy=false; appState.isSpinning=false; updateCooldownUI(); }
 }
-
-function claimWin() {
-    document.getElementById('gamble-modal').classList.remove('open');
-    document.getElementById('gamble-game-modal').classList.remove('open');
-    
-    fetch('/api/wheel/spin', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tg_id: appState.user.tg_id, prize_value: appState.currentPendingWin, prize_label: `+${appState.currentPendingWin}₽`, is_other_prize: false })
-    });
-    appState.user.balance += appState.currentPendingWin;
-    recordWheelToHistory(`+${appState.currentPendingWin}₽ (Забрал)`);
-    
-    appState.currentPendingWin = 0;
-    appState.upgradeLevel = 0;
-    appState.isGambling = false;
-    updateUI();
+async function claimWin() {
+    if (!pendingWheel || wheelBusy) return;
+    wheelBusy=true;
+    try {
+        const d=await wheelApi('claim',{spin_id:pendingWheel.spin_id,level:pendingWheel.level});
+        pendingWheel=null;
+        appState.user.balance=d.balance;
+        document.getElementById('gamble-modal').classList.remove('open');
+        document.getElementById('gamble-game-modal').classList.remove('open');
+        recordWheelToHistory('+'+d.amount+' ₽');
+        loadTransactions();
+    } catch(e) { tg.showAlert(e.message); }
+    finally { wheelBusy=false; }
 }
-
 function startGamble() {
-    if (appState.upgradeLevel >= 10) return tg.showAlert("Вы достигли максимального уровня апгрейда!");
-    appState.isGambling = true;
+    if (!pendingWheel || wheelBusy) return;
+    if (pendingWheel.level>=10) return claimWin();
     document.getElementById('gamble-modal').classList.remove('open');
     document.getElementById('gamble-game-modal').classList.add('open');
-    
-    document.getElementById('upgrade-title').textContent = `Апгрейд x${Math.pow(2, appState.upgradeLevel + 1)}`;
-    
-    const needle = document.getElementById('gamble-needle');
-    needle.style.transition = 'none';
-    needle.style.transform = `translateX(-50%) rotate(0deg)`;
-    
-    document.getElementById('gamble-spin-btn').disabled = false;
-    document.getElementById('gamble-spin-btn').textContent = 'Крутить';
+    document.getElementById('upgrade-title').textContent='Апгрейд x'+Math.pow(2,pendingWheel.level+1);
+    const needle=document.getElementById('gamble-needle');
+    needle.style.transition='none'; needle.style.transform='translateX(-50%) rotate(0deg)';
+    document.getElementById('gamble-spin-btn').disabled=false;
 }
-
-function runGamble() {
-    if (!appState.isGambling) return;
-    const btn = document.getElementById('gamble-spin-btn');
-    btn.disabled = true; btn.textContent = 'Крутим...';
-
-    const win = Math.random() > 0.5;
-    let targetAngle = win ? (Math.floor(Math.random() * 170) + 5) : (Math.floor(Math.random() * 170) + 185);
-    targetAngle += 360 * 5;
-
-    const needle = document.getElementById('gamble-needle');
-    needle.style.transition = 'transform 4s cubic-bezier(0.1, 0.8, 0.2, 1)';
-    needle.style.transform = `translateX(-50%) rotate(${targetAngle}deg)`;
-
-    setTimeout(() => {
-        if (win) {
-            appState.currentPendingWin *= 2;
-            appState.upgradeLevel++;
-            document.getElementById('win-amount').textContent = appState.currentPendingWin + ' ₽';
-            tg.showAlert(`🎉 ПОБЕДА! Ваш приз увеличен до ${appState.currentPendingWin} ₽!`);
-            document.getElementById('gamble-game-modal').classList.remove('open');
-            
-            if (appState.upgradeLevel >= 10) {
-                claimWin();
-            } else {
-                document.getElementById('gamble-modal').classList.add('open');
-            }
-        } else {
-            tg.showAlert('💀 Фортуна отвернулась от вас. Вы потеряли этот выигрыш.');
-            document.getElementById('gamble-game-modal').classList.remove('open');
-            appState.currentPendingWin = 0;
-            appState.upgradeLevel = 0;
-            appState.isGambling = false;
-            recordWheelToHistory('Lose (Гэмбл)');
-            updateUI();
-        }
-        btn.disabled = false; btn.textContent = 'Крутить';
-    }, 4000);
+async function runGamble() {
+    if (!pendingWheel || wheelBusy) return;
+    wheelBusy=true;
+    const btn=document.getElementById('gamble-spin-btn'); btn.disabled=true;
+    try {
+        const d=await wheelApi('gamble',{spin_id:pendingWheel.spin_id,level:pendingWheel.level});
+        pendingWheel=d.pending;
+        const needle=document.getElementById('gamble-needle');
+        needle.style.transition='transform 4s cubic-bezier(0.1, 0.8, 0.2, 1)';
+        needle.style.transform=`translateX(-50%) rotate(${1800+(d.won?90:270)}deg)`;
+        await new Promise(r=>setTimeout(r,4000));
+        document.getElementById('gamble-game-modal').classList.remove('open');
+        if (d.won) showPending(d.pending);
+        else { tg.showAlert('Вы потеряли этот выигрыш.'); recordWheelToHistory('Lose (Гэмбл)'); }
+    } catch(e) { tg.showAlert(e.message); }
+    finally { wheelBusy=false; btn.disabled=false; }
 }
 
 function recordWheelToHistory(text) {
