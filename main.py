@@ -102,7 +102,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
         "hwidDeviceLimit": devices,
         "dataLimit": 0,
         "status": "ACTIVE"
-        "activeInternalSquads": ["ВСТАВЬ_СЮДА_UUID_СКВАДА"]
+        "activeInternalSquads": ["d8b8ec41-cb49-4338-82bf-67b3f8cccf95"]
     }
 
     try:
