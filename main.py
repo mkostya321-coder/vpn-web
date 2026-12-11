@@ -101,7 +101,7 @@ async def create_remnawave_user(username: str, days: int, devices: int):
         "expireAt": expire_date,
         "hwidDeviceLimit": devices,
         "dataLimit": 0,
-        "status": "ACTIVE"
+        "status": "ACTIVE",
         "activeInternalSquads": ["d8b8ec41-cb49-4338-82bf-67b3f8cccf95"]
     }
 
