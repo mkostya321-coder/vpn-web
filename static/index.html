@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
-    <link rel="stylesheet" href="/static/css/style.css?v=12-winter">
+    <link rel="stylesheet" href="/static/css/style.css?v=13-topup">
     <title>NC VPN</title>
 <style>.nc-legal{box-sizing:border-box;width:min(94vw,620px);max-height:85dvh;overflow:auto;background:var(--bg,#171b24);color:var(--text,#fff);border:1px solid var(--border,#444);border-radius:18px;padding:22px;margin:auto}.nc-legal::backdrop{background:#000b}.nc-legal h3{margin:20px 0 8px}.nc-legal p{line-height:1.55;margin:8px 0}.nc-legal-brand{letter-spacing:2px;color:var(--accent,#8ba9ff);font-size:12px}.nc-legal-buttons{display:grid;gap:8px;margin:12px auto;max-width:420px}</style></head>
 <body>
@@ -77,21 +77,19 @@
     </div>
 </div>
 
-<div class="modal" id="topup-modal">
-    <div class="modal-content">
-        <div class="modal-close" onclick="closeTopupModal()">✕</div>
-        <h3 style="margin-bottom: 15px;">Пополнение баланса</h3>
-        <input type="number" id="topup-amount-input" placeholder="Сумма" style="font-size: 20px; text-align: center; margin-bottom: 10px;">
-        
-        <!-- ПОЛЕ ДЛЯ ПАРОЛЯ -->
-        <input type="password" id="topup-password-input" placeholder="Пароль для пополнения" style="text-align: center; margin-bottom: 15px;">
-        
-        <div style="display: flex; gap: 8px; margin-bottom: 15px;">
-            <button class="btn" onclick="setTopupAmount(100)">100 ₽</button>
-            <button class="btn" onclick="setTopupAmount(250)">250 ₽</button>
-            <button class="btn" onclick="setTopupAmount(500)">500 ₽</button>
-        </div>
-        <button class="btn btn-success" onclick="confirmTopup()">Пополнить</button>
+<div class="modal" id="topup-modal" role="dialog" aria-modal="true" aria-labelledby="topup-title">
+    <div class="modal-content nc-topup">
+        <div class="nc-topup-nav"><button type="button" aria-label="Назад" onclick="closeTopupModal()">←</button><strong>NC</strong><button type="button" aria-label="История операций" onclick="closeTopupModal(); switchTab('profile');">◷</button></div>
+        <h3 id="topup-title">Пополнение баланса</h3>
+        <p class="nc-topup-muted">Оставайтесь на связи вместе с NC</p>
+        <div class="card nc-topup-balance"><span class="nc-topup-muted">Текущий баланс</span><strong id="topup-current-balance">—</strong><span id="topup-status"></span></div>
+        <label for="topup-amount-input" class="nc-topup-label">Сумма пополнения</label>
+        <div class="nc-topup-field"><span>Введите сумму</span><div><input type="number" id="topup-amount-input" min="10" max="100000" step="0.01" inputmode="decimal" oninput="refreshTopupAmount()"><b>₽</b></div></div>
+        <div class="nc-topup-presets"><button type="button" class="btn" data-amount="100" onclick="setTopupAmount(100)">100 ₽</button><button type="button" class="btn" data-amount="300" onclick="setTopupAmount(300)">300 ₽</button><button type="button" class="btn" data-amount="500" onclick="setTopupAmount(500)">500 ₽</button><button type="button" class="btn" data-amount="1000" onclick="setTopupAmount(1000)">1000 ₽</button></div>
+        <div class="nc-topup-total"><span>К зачислению</span><strong id="topup-total">300 ₽</strong></div>
+        <button type="button" class="btn nc-topup-pay" id="topup-pay" onclick="confirmTopup()">Пополнить на 300 ₽</button>
+        <p class="nc-topup-muted nc-topup-note">Оплата скоро будет доступна</p>
+        <footer>NC • CONNECT WITHOUT LIMITS</footer>
     </div>
 </div>
 
@@ -343,11 +341,11 @@
     Бот для заработка - <a href="https://t.me/ncjobbot" target="_blank">@ncjobbot</a>
 </div>
 
-<script src="/static/js/state.js?v=28"></script>
-<script src="/static/js/user.js?v=25"></script>
-<script src="/static/js/wheel.js?v=25"></script>
-<script src="/static/js/admin.js?v=26"></script>
-<script src="/static/js/main.js?v=37"></script>
+<script src="/static/js/state.js?v=29"></script>
+<script src="/static/js/user.js?v=27-topup"></script>
+<script src="/static/js/wheel.js?v=27"></script>
+<script src="/static/js/admin.js?v=27"></script>
+<script src="/static/js/main.js?v=38"></script>
 <dialog id="legal-terms" class="nc-legal"><div class="nc-legal-brand">NEW CHAPTER / NC VPN</div><h2>Пользовательское соглашение</h2><p>Проект редакции · 11.12.2026</p><h3>1. Общие положения</h3><p>NC VPN (NEW CHAPTER) предоставляет доступ к VPN через Telegram Mini App. Исполнитель: New Chapter Company. Условия применяются при заключении договора на оказание услуг.</p><h3>2. Услуги и тарифы</h3><p>Доступ предоставляется на условиях выбранного ежедневного или фиксированного тарифа. Цена, срок и число устройств отображаются до покупки. Ежедневный тариф предусматривает списание с внутреннего баланса. При недостатке средств или окончании оплаченного срока доступ может быть прекращён.</p><h3>3. Оплата и возвраты</h3><p>Пополнение баланса и покупка тарифа являются отдельными операциями. После подключения Platega оплата будет проводиться через платёжного партнёра. При отмене фиксированного тарифа приложение рассчитывает возврат на внутренний баланс. Для возврата денежных средств, ошибочных списаний или непредоставленных услуг обращайтесь в поддержку. Обязательные права потребителя сохраняются.</p><h3>4. Правила использования</h3><p>Запрещены противоправные действия, вредоносная активность, несанкционированный доступ к чужим системам и злоупотребление инфраструктурой. Пользователь обязан защищать ссылку подписки и соблюдать ограничения тарифа.</p><h3>5. Доступность и ответственность</h3><p>Возможны технические перерывы и ограничения сторонних сетей. VPN не гарантирует абсолютную анонимность или доступность всех ресурсов. Ответственность определяется применимым законодательством.</p><h3>6. Ограничение доступа</h3><p>Доступ может быть ограничен при нарушении условий, угрозе безопасности или законном требовании. Вопросы оплаченного остатка рассматриваются согласно договору и законодательству.</p><h3>7. Изменения и поддержка</h3><p>Актуальная редакция публикуется в приложении. Существенные изменения доводятся до пользователей в предусмотренном законом порядке. Поддержка доступна в разделе «Поддержка». Контакт исполнителя: https://newchaptersupport.art.</p><button class="btn" onclick="this.closest('dialog').close()">Закрыть</button></dialog>
 <dialog id="legal-privacy" class="nc-legal"><div class="nc-legal-brand">NEW CHAPTER / NC VPN</div><h2>Политика конфиденциальности</h2><p>Проект редакции · 11.12.2026</p><h3>1. Оператор данных</h3><p>Оператор NC VPN: New Chapter Company. Политика описывает обработку данных при использовании сервиса.</p><h3>2. Какие данные обрабатываются</h3><p>Числовой Telegram ID, имя пользователя, отображаемое имя, баланс, тарифы, история операций, промокоды, обращения в поддержку и данные подписки. Инфраструктура может обрабатывать IP-адреса, технические журналы и сведения об устройствах. Точный состав журналов и сроки их хранения: [указать после проверки настроек].</p><h3>3. Цели и основания</h3><p>Данные используются для идентификации, исполнения договора, предоставления доступа, расчётов, поддержки, безопасности и исполнения требований закона. Правовые основания определяются применимым законодательством; согласие запрашивается отдельно, когда необходимо.</p><h3>4. Платежи и получатели</h3><p>После подключения Platega платёжному партнёру будет передаваться сумма, идентификатор операции и постоянный идентификатор покупателя в формате Telegram ID@telegram.org. Для работы сервиса могут привлекаться Telegram, хостинг Amvera и поставщики VPN-инфраструктуры. Условия трансграничной передачи: [указать страны и основания].</p><h3>5. Хранение и безопасность</h3><p>Данные хранятся в течение срока, необходимого для оказания услуг и выполнения обязательных требований. Конкретные сроки по категориям: 30 дней после каждой оплаты. Применяются меры контроля доступа и защиты данных; абсолютная безопасность не гарантируется.</p><h3>6. Права пользователя</h3><p>Пользователь может обращаться за доступом к данным, исправлением, удалением и реализацией иных прав, предусмотренных применимым законодательством. Контакт: https://newchaptersupport.art. При наличии соответствующего права можно обратиться в надзорный орган.</p><h3>7. Изменения</h3><p>Актуальная редакция доступна в приложении. О существенных изменениях сообщается в порядке, предусмотренном законом.</p><button class="btn" onclick="this.closest('dialog').close()">Закрыть</button></dialog></body>
 </html>
