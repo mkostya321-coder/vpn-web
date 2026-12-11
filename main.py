@@ -13,7 +13,7 @@ from fastapi import FastAPI, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import select, delete, update, func
+from sqlalchemy import select, delete, update, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from contextlib import asynccontextmanager
@@ -71,6 +71,9 @@ async def daily_charge():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    async with async_session() as db:
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_wheel_pending (user_id INTEGER PRIMARY KEY, spin_id TEXT NOT NULL, amount INTEGER NOT NULL, level INTEGER NOT NULL)"))
+        await db.commit()
     async with async_session() as db:
         for devices, price in VPN_PRICES.items():
             await db.execute(update(User).where(User.selected_devices == devices).values(daily_price=price))
@@ -189,13 +192,17 @@ class FixedTariffBuy(BaseModel):
 class TariffCancel(BaseModel):
     tg_id: int
 class SpinResult(BaseModel):
-    tg_id: int; prize_value: float; prize_label: str; is_other_prize: bool = False
+    tg_id: int
+    class Config:
+        extra = "forbid"
 class SupportRequest(BaseModel):
     user_id: int; username: str; subject: str; message: str
 class CreateUserRequest(BaseModel):
     telegram_id: int; devices: int = 1
 class GambleRequest(BaseModel):
-    tg_id: int; original_win: float; won_gamble: bool
+    tg_id: int; spin_id: str; level: int
+    class Config:
+        extra = "forbid"
 class TariffCreate(BaseModel):
     price: int; desc: str; days: int; devices: int; limit_count: int
 class WheelItemCreate(BaseModel):
@@ -276,9 +283,6 @@ async def protect_api(request: Request, call_next):
             raise HTTPException(403, "Access denied")
         if path == "/api/user/balance" and not owner:
             raise HTTPException(403, "Test topup is owner-only")
-        # Temporarily disable insecure client-controlled prizes until next update.
-        if path in ("/api/wheel/spin", "/api/wheel/gamble"):
-            raise HTTPException(403, "Wheel temporarily unavailable")
         match = re.fullmatch(r"/api/(?:user|owner/check)/(\d+)(?:/transactions)?", path)
         if match and int(match.group(1)) != uid and not admin:
             raise HTTPException(403, "Telegram ID mismatch")
@@ -337,7 +341,7 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
         "active_fixed_desc": u.active_fixed_desc,
         "active_fixed_expires": u.active_fixed_expires.isoformat() if u.active_fixed_expires else None,
         "active_fixed_devices": u.active_fixed_devices,
-        "last_spin": u.last_spin.isoformat() if u.last_spin else None,
+        "last_spin": utc(u.last_spin).isoformat() if u.last_spin else None,
         "active_discount": discount,
         "discount_expires": discount_expires
     }}
@@ -466,25 +470,80 @@ async def delete_tariff(id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
     return {"ok": True}
 
+async def wheel_pending(db, uid):
+    row = (await db.execute(text("SELECT spin_id, amount, level FROM nc_wheel_pending WHERE user_id=:uid"), {"uid": uid})).mappings().first()
+    return dict(row) if row else None
+
+@app.get("/api/wheel/status")
+async def wheel_status(request: Request, db: AsyncSession = Depends(get_db)):
+    uid = request.state.identity["id"]
+    u = await db.get(User, uid)
+    if not u or u.is_blocked:
+        return {"ok": False, "error": "Аккаунт недоступен"}
+    return {"ok": True, "pending": await wheel_pending(db, uid), "last_spin": utc(u.last_spin).isoformat() if u.last_spin else None, "balance": u.balance}
+
 @app.post("/api/wheel/spin")
 async def record_spin(data: SpinResult, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
-    if u:
-        u.last_spin = datetime.now(timezone.utc)
-        if not data.is_other_prize:
-            u.balance += data.prize_value
-            await add_transaction(db, u.id, data.prize_value, "wheel_win")
-            await send_tg_log("LOG_WHEEL_CHAT_ID", f"🎰 <b>Колесо</b>\n\n👤 {u.username}\n💰 {data.prize_label}", "LOG_WHEEL_TOPIC_ID")
-        else:
-            await send_tg_log("LOG_OTHER_CHAT_ID", f"🎁 <b>Заявка</b>\n\n👤 {u.username}\n🏆 {data.prize_label}\n\n<i>Ручная выдача 48ч.</i>", "LOG_OTHER_TOPIC_ID")
-        await db.commit()
-    return {"ok": True}
+    if not u or u.is_blocked:
+        return {"ok": False, "error": "Аккаунт недоступен"}
+    if await wheel_pending(db, u.id):
+        return {"ok": False, "error": "Сначала заберите предыдущий выигрыш"}
+    now = datetime.now(timezone.utc)
+    if u.last_spin and now < utc(u.last_spin) + timedelta(days=7):
+        return {"ok": False, "error": "Кулдаун ещё не закончился"}
+    items = (await db.execute(select(WheelItem).order_by(WheelItem.order, WheelItem.id))).scalars().all()
+    if not items or any(i.prize_type not in ("topup", "other") or not 0 <= i.value <= 1000000 for i in items):
+        return {"ok": False, "error": "Колесо недоступно"}
+    index = secrets.randbelow(len(items))
+    prize = items[index]
+    snapshot = [{"id": i.id, "label": i.label, "color": i.color, "value": i.value, "prize_type": i.prize_type} for i in items]
+    u.last_spin = now
+    pending = None
+    if prize.prize_type == "topup" and prize.value > 0:
+        pending = {"spin_id": secrets.token_hex(16), "amount": prize.value, "level": 0}
+        await db.execute(text("INSERT INTO nc_wheel_pending VALUES (:uid,:spin_id,:amount,:level)"), {"uid": u.id, **pending})
+    else:
+        db.add(Transaction(user_id=u.id, amount=0, type="wheel_other" if prize.prize_type == "other" else "wheel_lose"))
+    await db.commit()
+    if prize.prize_type == "other":
+        try:
+            import html
+            await asyncio.wait_for(send_tg_log("LOG_OTHER_CHAT_ID", f"🎁 Приз: {html.escape(prize.label)}; ID: {u.id}", "LOG_OTHER_TOPIC_ID"), timeout=5)
+        except Exception:
+            print(f"Wheel other prize notification failed: {u.id}", flush=True)
+    return {"ok": True, "items": snapshot, "index": index, "pending": pending, "last_spin": now.isoformat()}
 
+@app.post("/api/wheel/claim")
 @app.post("/api/wheel/gamble")
-async def gamble(data: GambleRequest, db: AsyncSession = Depends(get_db)):
+async def settle_wheel(data: GambleRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
-    if u and not data.won_gamble: u.balance -= data.original_win; await db.commit()
-    return {"ok": True}
+    if not u or u.is_blocked:
+        return {"ok": False, "error": "Аккаунт недоступен"}
+    pending = await wheel_pending(db, u.id)
+    if not pending or pending["spin_id"] != data.spin_id or pending["level"] != data.level:
+        return {"ok": False, "error": "Выигрыш уже обработан. Обновите страницу"}
+    amount = pending["amount"]
+    if request.url.path.endswith("/gamble"):
+        if pending["level"] >= 10:
+            return {"ok": False, "error": "Лимит удвоений"}
+        won = bool(secrets.randbelow(2))
+        if won:
+            pending["amount"] *= 2
+            pending["level"] += 1
+            await db.execute(text("UPDATE nc_wheel_pending SET amount=:amount, level=:level WHERE user_id=:uid"), {**pending, "uid": u.id})
+        else:
+            await db.execute(text("DELETE FROM nc_wheel_pending WHERE user_id=:uid"), {"uid": u.id})
+            db.add(Transaction(user_id=u.id, amount=0, type="wheel_lose"))
+        await db.commit()
+        return {"ok": True, "won": won, "pending": pending if won else None}
+    await db.execute(text("DELETE FROM nc_wheel_pending WHERE user_id=:uid"), {"uid": u.id})
+    await db.execute(update(User).where(User.id == u.id).values(balance=User.balance + amount))
+    db.add(Transaction(user_id=u.id, amount=amount, type="wheel_win"))
+    await db.commit()
+    return {"ok": True, "amount": amount, "balance": u.balance}
 
 @app.get("/api/wheel_items")
 async def get_wheel_items(db: AsyncSession = Depends(get_db)):
