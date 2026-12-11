@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import List
 
 from database import (init_db, get_db, User, Tariff, WheelItem, 
@@ -60,9 +61,12 @@ async def daily_charge():
         for u in res.scalars().all():
             if u.active_fixed_expires and u.active_fixed_expires.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc): 
                 continue
-            u.balance = max(0, u.balance - u.daily_price)
+            charge = min(u.balance, u.daily_price)
+            u.balance = max(0, u.balance - charge)
+            session.add(Transaction(user_id=u.id, amount=-charge, type="daily_charge"))
         await session.execute(update(Tariff).values(sold_count=0))
         await session.commit()
+    await sync_vpn_users()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -73,6 +77,7 @@ async def lifespan(app: FastAPI):
                 admin.password = hash_admin_password(admin.password)
         await db.commit()
     scheduler.add_job(daily_charge, 'cron', hour=0, minute=0)
+    scheduler.add_job(sync_vpn_users, 'interval', seconds=60, max_instances=1, coalesce=True)
     scheduler.start()
     yield
     scheduler.shutdown()
@@ -86,88 +91,89 @@ async def root():
 
 # --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННАЯ ЛОГИКА ДЛЯ 3.0+) ---
 
-async def create_remnawave_user(username: str, days: int, devices: int):
-    rw_url = os.getenv("REMNAWAVE_URL")
-    rw_token = os.getenv("REMNAWAVE_TOKEN")
-    caddy_api_key = os.getenv("REMNAWAVE_API_KEY")
+# Remnawave 3.x: numeric user ID, not UUID.
+VPN_PRICES = {1: 6, 2: 7, 3: 8, 4: 8, 5: 9}
+vpn_lock = asyncio.Lock()
 
-    if not rw_url or not rw_token:
-        return None, "В Amvera не заданы переменные REMNAWAVE_URL или REMNAWAVE_TOKEN"
 
-    rw_url = rw_url.rstrip('/')
+def utc(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
-    headers = {
-        "Authorization": f"Bearer {rw_token}",
-        "Content-Type": "application/json",
-        "x-forwarded-for": "127.0.0.1",
-        "x-forwarded-proto": "https"
-    }
-    if caddy_api_key:
-        headers["X-Api-Key"] = caddy_api_key
 
-    days = max(1, days)
-    expire_date = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+def entitlement(user):
+    now = datetime.now(timezone.utc)
+    if user.is_blocked:
+        return None, 1
+    if user.active_fixed_expires and utc(user.active_fixed_expires) > now:
+        return utc(user.active_fixed_expires), user.active_fixed_devices or 1
+    if user.daily_price <= 0 or user.balance < user.daily_price:
+        return None, user.selected_devices or 1
+    local = now.astimezone(ZoneInfo("Europe/Moscow"))
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return (midnight + timedelta(days=int(user.balance // user.daily_price))).astimezone(timezone.utc), user.selected_devices or 1
 
-    # Базовый payload для создания
-    payload = {
-        "username": username,
-        "expireAt": expire_date,
-        "hwidDeviceLimit": devices,
-        "dataLimit": 0,
-        "status": "ACTIVE",
-        "activeInternalSquads": ["d8b8ec41-cb49-4338-82bf-67b3f8cccf95"]
-    }
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            # 1. Пытаемся создать нового пользователя
-            async with session.post(f"{rw_url}/api/users", json=payload, headers=headers) as resp:
-                if resp.status in [200, 201]:
-                    user_data = await resp.json()
-                    inner = user_data.get("response", user_data)
-                    short_uuid = inner.get("shortUuid")
-                    if not short_uuid:
-                        return None, f"Пользователь создан, но в ответе нет shortUuid: {user_data}"
-                
-                # 2. Если пользователь уже существует (400), обновляем его
-                elif resp.status == 400:
-                    # Отправляем PATCH на общий эндпоинт, передавая username в теле
-                    patch_payload = payload.copy()
-                    patch_payload["username"] = username
-                    
-                    async with session.patch(f"{rw_url}/api/users", json=patch_payload, headers=headers) as patch_resp:
-                        if patch_resp.status not in [200, 201, 204]:
-                            err_text = await patch_resp.text()
-                            return None, f"Ошибка обновления Remnawave (Код {patch_resp.status}): {err_text[:200]}"
-                    
-                    # После успешного обновления нужно получить shortUuid
-                    async with session.get(f"{rw_url}/api/users/by-username/{username}", headers=headers) as get_resp:
-                        if get_resp.status == 200:
-                            user_data = await get_resp.json()
-                            inner = user_data.get("response", user_data)
-                            short_uuid = inner.get("shortUuid")
-                        else:
-                            err_text = await get_resp.text()
-                            return None, f"Не удалось получить данные пользователя (Код {get_resp.status}): {err_text[:200]}"
-                
-                # 3. Другие ошибки при создании
-                else:
-                    err_text = await resp.text()
-                    return None, f"Ошибка создания Remnawave (Код {resp.status}): {err_text[:200]}"
+async def rw_call(session, method, path, payload=None, missing=False):
+    url = os.getenv("REMNAWAVE_URL", "").rstrip("/")
+    token = os.getenv("REMNAWAVE_TOKEN")
+    if not url or not token:
+        raise RuntimeError("Remnawave configuration missing")
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "https"}
+    if os.getenv("REMNAWAVE_API_KEY"):
+        headers["X-Api-Key"] = os.getenv("REMNAWAVE_API_KEY")
+    async with session.request(method, url + path, headers=headers, json=payload) as response:
+        if missing and response.status == 404:
+            return None
+        if response.status not in (200, 201, 204):
+            raise RuntimeError(f"Remnawave {method} {response.status}")
+        if response.status == 204:
+            return {}
+        data = await response.json()
+        return data.get("response", data)
 
-            if not short_uuid:
-                return None, "Не удалось получить shortUuid пользователя."
 
-            # 4. Формируем ссылку
-            sub_domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip('/')
-            if not sub_domain.startswith("http"):
-                sub_url = f"https://{sub_domain}/{short_uuid}"
-            else:
-                sub_url = f"{sub_domain}/{short_uuid}"
-            return sub_url, None
+async def reconcile_vpn(user, create=False):
+    expires, devices = entitlement(user)
+    username = f"tg_{user.id}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        remote = await rw_call(session, "GET", f"/api/users/by-username/{username}", missing=True)
+        if remote is None and (not create or expires is None):
+            return None
+        if expires is None:
+            if remote.get("status") != "DISABLED":
+                await rw_call(session, "POST", f"/api/users/{remote['id']}/actions/disable", {})
+            return None
+        payload = {"expireAt": expires.isoformat(), "hwidDeviceLimit": devices, "telegramId": user.id, "status": "ACTIVE"}
+        if remote is None:
+            payload.update(username=username, dataLimit=0, activeInternalSquads=["d8b8ec41-cb49-4338-82bf-67b3f8cccf95"])
+            remote = await rw_call(session, "POST", "/api/users", payload)
+        else:
+            # Never reactivate an old credential before revocation succeeds.
+            if remote.get("status") in ("DISABLED", "EXPIRED") or utc(datetime.fromisoformat(remote["expireAt"].replace("Z", "+00:00"))) <= datetime.now(timezone.utc):
+                await rw_call(session, "POST", f"/api/users/{remote['id']}/actions/revoke", {})
+            old_exp = utc(datetime.fromisoformat(remote["expireAt"].replace("Z", "+00:00")))
+            if remote.get("status") != "ACTIVE" or abs((old_exp-expires).total_seconds()) > 1 or remote.get("hwidDeviceLimit") != devices or remote.get("telegramId") != user.id:
+                payload["id"] = remote["id"]
+                await rw_call(session, "PATCH", "/api/users", payload)
+            remote = await rw_call(session, "GET", f"/api/users/by-username/{username}")
+        short = remote.get("shortUuid")
+        if not short:
+            raise RuntimeError("Remnawave returned no subscription ID")
+        domain = os.getenv("SUB_DOMAIN", "sub.ncvpn.xyz").rstrip("/")
+        return (domain if domain.startswith("https://") else "https://" + domain) + "/" + short
 
-    except Exception as e:
-        return None, f"Критическая ошибка: {str(e)}"
+
+async def sync_vpn_users():
+    async with vpn_lock:
+        async with async_session() as db:
+            users = (await db.execute(select(User))).scalars().all()
+            for user in users:
+                try:
+                    await reconcile_vpn(user)
+                except Exception as exc:
+                    print(f"VPN sync {user.id}: {type(exc).__name__}: {exc}", flush=True)
+
+
 # --- 3. МОДЕЛИ ЗАПРОСОВ ---
 
 class UserSync(BaseModel):
@@ -504,35 +510,25 @@ async def update_wheel_order(data: WheelOrderUpdate, db: AsyncSession = Depends(
 
 @app.post("/api/create-vpn")
 async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db)):
-    try:
+    async with vpn_lock:
         user = await db.get(User, req.telegram_id)
-        if not user: return {"ok": False, "error": "Пользователь не найден"}
-        if user.is_blocked: return {"ok": False, "error": "Аккаунт заблокирован"}
-
-        now = datetime.now(timezone.utc)
-        days_left = 1
-        devices_to_use = 1
-
-        if user.active_fixed_expires:
-            exp = user.active_fixed_expires.replace(tzinfo=timezone.utc) if user.active_fixed_expires.tzinfo is None else user.active_fixed_expires
-            if exp > now:
-                days_left = max(1, (exp - now).days)
-                devices_to_use = user.active_fixed_devices or 1
-            else:
-                return {"ok": False, "error": "Срок действия тарифа истек. Купите новый."}
-        else:
-            if user.balance < user.daily_price: return {"ok": False, "error": "Недостаточно средств на балансе."}
-            days_left = int(user.balance // user.daily_price)
-            devices_to_use = req.devices
-
-        username = f"tg_{user.id}"
-        sub_url, error_msg = await create_remnawave_user(username, days_left, devices_to_use)
-        
-        if sub_url: return {"ok": True, "subscription_url": sub_url}
-        else: return {"ok": False, "error": error_msg}
-    except Exception as e:
-        print(f"ОШИБКА В /api/create-vpn: {e}")
-        return {"ok": False, "error": f"Внутренняя ошибка: {str(e)}"}
+        if not user or user.is_blocked:
+            return {"ok": False, "error": "Аккаунт недоступен"}
+        if req.devices not in VPN_PRICES:
+            return {"ok": False, "error": "Неверное количество устройств"}
+        fixed = user.active_fixed_expires and utc(user.active_fixed_expires) > datetime.now(timezone.utc)
+        if not fixed:
+            if user.balance < VPN_PRICES[req.devices]:
+                return {"ok": False, "error": "Недостаточно средств на балансе"}
+            user.selected_devices = req.devices
+            user.daily_price = VPN_PRICES[req.devices]
+            await db.commit()
+        try:
+            link = await reconcile_vpn(user, create=True)
+            return {"ok": bool(link), "subscription_url": link}
+        except Exception as exc:
+            print(f"VPN create {user.id}: {exc}", flush=True)
+            return {"ok": False, "error": "Ошибка связи с Remnawave. Повторите позже."}
 
 @app.post("/api/support")
 async def send_support(req: SupportRequest):
