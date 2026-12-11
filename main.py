@@ -3,11 +3,14 @@ import hmac
 import hashlib
 import json
 import time
+import secrets
+import re
+import math
 from urllib.parse import parse_qsl
 import asyncio
 import aiohttp
-from fastapi import FastAPI, Depends, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Depends, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select, delete, update, func
@@ -64,6 +67,11 @@ async def daily_charge():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    async with async_session() as db:
+        for admin in (await db.execute(select(Admin))).scalars():
+            if not admin.password.startswith("pbkdf2$"):
+                admin.password = hash_admin_password(admin.password)
+        await db.commit()
     scheduler.add_job(daily_charge, 'cron', hour=0, minute=0)
     scheduler.start()
     yield
@@ -232,6 +240,59 @@ def verified_telegram_user(x_telegram_init_data: str = Header(default="")):
         raise HTTPException(401, "Invalid Telegram session")
 
 
+# Authorization for all API routes. Admin sessions are memory-only.
+admin_sessions = {}
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    try:
+        identity = verified_telegram_user(request.headers.get("X-Telegram-Init-Data", ""))
+        uid = identity["id"]
+        owner = is_owner(uid)
+        session_token = request.headers.get("X-NC-Admin-Session", "")
+        session = admin_sessions.get(session_token)
+        admin = owner
+        if session and session[0] == uid and session[2] > time.time():
+            async with async_session() as db:
+                account = await db.get(Admin, session[1])
+                admin = admin or bool(account and account.tg_username == identity.get("username", "").lower())
+        request.state.identity = identity
+        request.state.admin = admin
+        method = request.method
+        owner_only = path in ("/api/admin/list", "/api/admin/create") or bool(re.fullmatch(r"/api/admin/\d+", path))
+        privileged = (path.startswith("/api/admin/") and path not in ("/api/admin/login", "/api/admin/logout")) or path == "/api/users/all" or (method != "GET" and (path.startswith("/api/tariffs") or path.startswith("/api/wheel_items")))
+        if (owner_only and not owner) or (privileged and not admin):
+            raise HTTPException(403, "Access denied")
+        if path == "/api/user/balance" and not owner:
+            raise HTTPException(403, "Test topup is owner-only")
+        # Temporarily disable insecure client-controlled prizes until next update.
+        if path in ("/api/wheel/spin", "/api/wheel/gamble"):
+            raise HTTPException(403, "Wheel temporarily unavailable")
+        match = re.fullmatch(r"/api/(?:user|owner/check)/(\d+)(?:/transactions)?", path)
+        if match and int(match.group(1)) != uid and not admin:
+            raise HTTPException(403, "Telegram ID mismatch")
+        if method in ("POST", "PUT", "PATCH"):
+            body = await request.body()
+            if body:
+                try:
+                    data = json.loads(body)
+                except ValueError:
+                    raise HTTPException(400, "Invalid JSON")
+                if not isinstance(data, dict):
+                    raise HTTPException(400, "Invalid body")
+                for key in ("tg_id", "telegram_id", "user_id", "requester_id"):
+                    if key in data and (type(data[key]) is not int or (data[key] != uid and not (admin and (privileged or path == "/api/promo/activate")))):
+                        raise HTTPException(403, "Telegram ID mismatch")
+                for key in ("amount", "new_balance", "balance_bonus"):
+                    if key in data and (type(data[key]) not in (int, float) or not math.isfinite(data[key]) or not 0 <= data[key] <= 1000000):
+                        raise HTTPException(400, "Invalid amount")
+        return await call_next(request)
+    except HTTPException as exc:
+        return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
+
 @app.post("/api/user/sync")
 async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db), identity: dict = Depends(verified_telegram_user)):
     if data.tg_id != identity["id"]:
@@ -281,8 +342,8 @@ async def get_transactions(tg_id: int, db: AsyncSession = Depends(get_db)):
 
 @app.post("/api/user/balance")
 async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
-    secret_password = os.getenv("TOPUP_PASSWORD", "portugal102070")
-    if data.password.strip() != secret_password:
+    secret_password = os.getenv("TOPUP_PASSWORD")
+    if not secret_password or not hmac.compare_digest(data.password.strip(), secret_password):
         return {"ok": False, "error": "Неверный пароль!"}
 
     u = await db.get(User, data.tg_id)
@@ -548,18 +609,50 @@ async def check_owner(tg_id: int):
     return {"ok": True, "is_owner": is_owner(tg_id)}
 
 @app.post("/api/admin/login")
-async def admin_login(data: AdminLoginRequest, db: AsyncSession = Depends(get_db)):
-    tg_username_clean = data.tg_username.lstrip('@').lower()
-    res = await db.execute(select(Admin).where(Admin.tg_username == tg_username_clean, Admin.login == data.login.strip(), Admin.password == data.password.strip()))
+async def admin_login(data: AdminLoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    identity = request.state.identity
+    username = identity.get("username", "").lower()
+    if not username or username != data.tg_username.lstrip('@').lower():
+        return {"ok": False, "error": "Access denied"}
+    res = await db.execute(select(Admin).where(Admin.tg_username == username, Admin.login == data.login.strip()))
     admin = res.scalars().first()
-    if not admin: return {"ok": False, "error": "Неверный логин, пароль или username"}
-    return {"ok": True, "name": admin.name}
+    if not admin or not check_admin_password(data.password.strip(), admin.password):
+        return {"ok": False, "error": "Неверные данные"}
+    if not admin.password.startswith("pbkdf2$"):
+        admin.password = hash_admin_password(data.password.strip())
+        await db.commit()
+    token = secrets.token_urlsafe(32)
+    for key, value in list(admin_sessions.items()):
+        if value[2] <= time.time() or value[0] == identity["id"]:
+            admin_sessions.pop(key, None)
+    admin_sessions[token] = (identity["id"], admin.id, time.time() + 3600)
+    return {"ok": True, "name": admin.name, "session": token}
+
+@app.post("/api/admin/logout")
+async def admin_logout(request: Request):
+    admin_sessions.pop(request.headers.get("X-NC-Admin-Session", ""), None)
+    return {"ok": True}
+
+def hash_admin_password(password):
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 600000).hex()
+    return f"pbkdf2${salt}${digest}"
+
+def check_admin_password(password, stored):
+    if not stored.startswith("pbkdf2$"):
+        return hmac.compare_digest(password.encode(), stored.encode())
+    try:
+        _, salt, digest = stored.split("$")
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 600000).hex()
+        return hmac.compare_digest(actual, digest)
+    except ValueError:
+        return False
 
 @app.get("/api/admin/list")
 async def list_admins(requester_id: int, db: AsyncSession = Depends(get_db)):
     if not is_owner(requester_id): return {"ok": False, "error": "Доступ запрещен"}
     res = await db.execute(select(Admin))
-    return {"ok": True, "admins": [{"id": a.id, "name": a.name, "tg_username": a.tg_username, "login": a.login, "password": a.password} for a in res.scalars().all()]}
+    return {"ok": True, "admins": [{"id": a.id, "name": a.name, "tg_username": a.tg_username, "login": a.login} for a in res.scalars().all()]}
 
 @app.post("/api/admin/create")
 async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_db)):
@@ -567,7 +660,7 @@ async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_
     tg_clean = data.tg_username.strip().lstrip('@').lower()
     check = await db.execute(select(Admin).where(Admin.tg_username == tg_clean))
     if check.scalars().first(): return {"ok": False, "error": "Уже существует"}
-    db.add(Admin(name=data.name.strip(), tg_username=tg_clean, login=data.login.strip(), password=data.password.strip()))
+    db.add(Admin(name=data.name.strip(), tg_username=tg_clean, login=data.login.strip(), password=hash_admin_password(data.password.strip())))
     await db.commit()
     return {"ok": True}
 
@@ -577,3 +670,8 @@ async def delete_admin(admin_id: int, requester_id: int, db: AsyncSession = Depe
     await db.execute(delete(Admin).where(Admin.id == admin_id))
     await db.commit()
     return {"ok": True}
+
+@app.get("/api/users/all")
+async def all_users(db: AsyncSession = Depends(get_db)):
+    users = (await db.execute(select(User))).scalars().all()
+    return {"ok": True, "users": [{"id": u.id, "username": u.username, "nickname": u.nickname, "balance": u.balance, "is_blocked": u.is_blocked} for u in users]}
