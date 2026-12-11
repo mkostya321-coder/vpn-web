@@ -123,3 +123,30 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
 #wheelCanvas { border-radius:50%; box-shadow:0 0 0 2px #c5e8f4,0 0 14px #9edbff66,inset 0 0 10px #fff; filter:saturate(.83); max-width:100%; height:auto; }
 .wheel-container::after { content:''; position:absolute; top:0; left:50%; transform:translateX(-50%); width:min(300px,100%); aspect-ratio:1; border-radius:50%; pointer-events:none; z-index:5; box-shadow:inset 0 0 20px 4px #d4f4ff99; background:radial-gradient(ellipse at 25% 3%,#fff9 0 3%,transparent 9%),radial-gradient(ellipse at 75% 4%,#e0f7ff99 0 2%,transparent 8%); }
 @media(prefers-reduced-motion:reduce){body::after{animation:none;}}
+
+/* NC topup — full-screen, native NC palette */
+#topup-modal { padding:0; background:var(--bg); align-items:stretch; overflow-y:auto; }
+#topup-modal .nc-topup { max-width:540px; margin:auto; min-height:100%; height:auto; padding:16px 18px 24px; text-align:left; border:0; border-radius:0; background-color:var(--bg); }
+.nc-topup-nav { display:flex; align-items:center; justify-content:space-between; margin-bottom:22px; }
+.nc-topup-nav strong { font-size:22px; letter-spacing:1px; }
+.nc-topup-nav button { background:none; color:var(--text); border:0; font-size:25px; width:44px; height:44px; cursor:pointer; }
+.nc-topup h3 { font-size:21px; margin-bottom:10px; }
+.nc-topup-muted { color:var(--text-muted); font-size:13px; }
+.nc-topup-balance { margin:20px 0; background-color:#17263a; border-color:#28425e; display:grid; gap:12px; }
+.nc-topup-balance strong { font-size:28px; }
+#topup-status { font-size:12px; color:var(--text-muted); }
+#topup-status.eligible { color:var(--success); }
+.nc-topup-label { display:block; font-weight:700; margin:0 0 12px; }
+.nc-topup-field { border:1px solid var(--accent); background:var(--card-bg); border-radius:14px; padding:13px; }
+.nc-topup-field span { font-size:12px; color:var(--text-muted); }
+.nc-topup-field div { display:flex; align-items:center; gap:10px; }
+.nc-topup-field input { border:0; background:transparent; margin:0; padding:10px 0 2px; font-size:20px; min-width:0; }
+.nc-topup-field b { color:var(--accent); }
+.nc-topup-presets { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px; margin:12px 0 26px; }
+.nc-topup-presets .btn { background-color:var(--card-bg); border:1px solid var(--border); padding:14px 3px; font-size:13px; white-space:nowrap; }
+.nc-topup-presets .selected { background-color:#12365b; border-color:var(--accent); }
+.nc-topup-total { display:flex; justify-content:space-between; border-top:1px solid var(--border); padding:20px 0; font-size:14px; }
+.nc-topup-total span { color:var(--text-muted); }
+.nc-topup-pay { padding:17px 10px; font-size:16px; }
+.nc-topup-note, .nc-topup footer { text-align:center; margin-top:17px; }
+.nc-topup footer { color:var(--text-muted); font-size:11px; letter-spacing:.7px; }
