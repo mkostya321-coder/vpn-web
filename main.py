@@ -1,7 +1,12 @@
 import os
+import hmac
+import hashlib
+import json
+import time
+from urllib.parse import parse_qsl
 import asyncio
 import aiohttp
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -201,8 +206,37 @@ async def add_transaction(db, user_id, amount, type_):
 
 # --- 4. ЭНДПОИНТЫ ---
 
+def verified_telegram_user(x_telegram_init_data: str = Header(default="")):
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise HTTPException(503, "BOT_TOKEN is not configured")
+    try:
+        pairs = parse_qsl(x_telegram_init_data, keep_blank_values=True, strict_parsing=True)
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError()
+        received = fields.pop("hash")
+        check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+        key = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+        expected = hmac.new(key, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(received, expected):
+            raise ValueError()
+        age = time.time() - int(fields["auth_date"])
+        if not -60 <= age <= 86400:
+            raise ValueError()
+        user = json.loads(fields["user"])
+        if type(user["id"]) is not int or user["id"] <= 0:
+            raise ValueError()
+        return user
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(401, "Invalid Telegram session")
+
+
 @app.post("/api/user/sync")
-async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db)):
+async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db), identity: dict = Depends(verified_telegram_user)):
+    if data.tg_id != identity["id"]:
+        raise HTTPException(403, "Telegram ID mismatch")
+    data.username = "@" + identity.get("username", "no_username")
     u = await db.get(User, data.tg_id)
     if not u:
         u = User(id=data.tg_id, username=data.username, nickname=data.nickname)
