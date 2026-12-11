@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_wheel_pending (user_id INTEGER PRIMARY KEY, spin_id TEXT NOT NULL, amount INTEGER NOT NULL, level INTEGER NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_notification_state (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL)"))
         await db.commit()
     async with async_session() as db:
         for devices, price in VPN_PRICES.items():
@@ -168,15 +169,75 @@ async def reconcile_vpn(user, create=False):
         return (domain if domain.startswith("https://") else "https://" + domain) + "/" + short
 
 
+# Notifications are sent by the API itself, without exposing user data to the bot.
+def notification_state(user, link):
+    if user.is_blocked:
+        return "blocked", None
+    expires, _ = entitlement(user)
+    if expires is None:
+        return "inactive", "🔴 NC VPN | Доступ приостановлен\n\nНедостаточно средств или закончился оплаченный период. Пополните баланс и откройте приложение."
+    if not link:
+        return None, None  # No provisioned VPN yet.
+    fixed = user.active_fixed_expires and utc(user.active_fixed_expires) > datetime.now(timezone.utc)
+    if fixed:
+        days = max(1, math.ceil((expires - datetime.now(timezone.utc)).total_seconds() / 86400))
+    else:
+        days = int(user.balance // user.daily_price)
+    if days <= 3:
+        return "low", (f"⚠️ NC VPN | Подписка заканчивается\n\nОсталось примерно {days} дн.\nБаланс: {user.balance:.2f} ₽\n\nПродлите доступ в приложении.")
+    return "active", None
+
+
+async def notify_vpn_state(user, link):
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        return
+    state, message = notification_state(user, link)
+    if state is None:
+        return
+    async with async_session() as db:
+        previous = (await db.execute(text("SELECT state FROM nc_notification_state WHERE user_id=:uid"), {"uid": user.id})).scalar_one_or_none()
+        await db.commit()
+        if previous == state:
+            return
+        if state == "inactive" and previous is None:
+            return  # Do not track accounts that have never had active VPN.
+        if state == "inactive" and previous not in ("active", "low"):
+            message = None
+        if state in ("active", "low") and previous in ("inactive", "blocked"):
+            message = "🟢 NC VPN | Доступ восстановлен\n\nVPN снова активен. Откройте приложение, чтобы получить актуальную подписку." + ("\n\n" + message if message else "")
+        if message:
+            payload = {"chat_id": user.id, "text": message}
+            app_url = os.getenv("NC_NOTIFICATION_APP_URL", "").strip()
+            if app_url.startswith("https://"):
+                payload["reply_markup"] = {"inline_keyboard": [[{"text": "🚀 Открыть NC VPN", "web_app": {"url": app_url}}]]}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload) as response:
+                    result = await response.json(content_type=None)
+                    if not result.get("ok") and response.status not in (400, 403):
+                        raise RuntimeError(f"Telegram notification HTTP {response.status}")
+                    if not result.get("ok"):
+                        print(f"NC notification unavailable for {user.id}: HTTP {response.status}", flush=True)
+        await db.execute(text("INSERT INTO nc_notification_state (user_id,state) VALUES (:uid,:state) ON CONFLICT(user_id) DO UPDATE SET state=excluded.state"), {"uid": user.id, "state": state})
+        await db.commit()
+
+
 async def sync_vpn_users():
     async with vpn_lock:
         async with async_session() as db:
             users = (await db.execute(select(User))).scalars().all()
-            for user in users:
-                try:
-                    await reconcile_vpn(user)
-                except Exception as exc:
-                    print(f"VPN sync {user.id}: {type(exc).__name__}: {exc}", flush=True)
+            await db.commit()
+        for user in users:
+            try:
+                link = await reconcile_vpn(user)
+            except Exception as exc:
+                print(f"VPN sync {user.id}: {type(exc).__name__}: {exc}", flush=True)
+                continue
+            try:
+                await notify_vpn_state(user, link)
+            except Exception as exc:
+                # Never log Telegram request URLs (they contain the bot token).
+                print(f"NC notification {user.id}: {type(exc).__name__}", flush=True)
 
 
 # --- 3. МОДЕЛИ ЗАПРОСОВ ---
