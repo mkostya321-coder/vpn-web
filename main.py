@@ -72,6 +72,8 @@ async def daily_charge():
 async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
+        for devices, price in VPN_PRICES.items():
+            await db.execute(update(User).where(User.selected_devices == devices).values(daily_price=price))
         for admin in (await db.execute(select(Admin))).scalars():
             if not admin.password.startswith("pbkdf2$"):
                 admin.password = hash_admin_password(admin.password)
@@ -92,7 +94,7 @@ async def root():
 # --- 2. ИНТЕГРАЦИЯ С REMNAWAVE (ИСПРАВЛЕННАЯ ЛОГИКА ДЛЯ 3.0+) ---
 
 # Remnawave 3.x: numeric user ID, not UUID.
-VPN_PRICES = {1: 6, 2: 7, 3: 8, 4: 8, 5: 9}
+VPN_PRICES = {1: 5, 2: 6, 3: 7, 4: 7, 5: 8, 6: 9, 7: 10, 8: 11, 9: 12, 10: 13}
 vpn_lock = asyncio.Lock()
 
 
@@ -306,7 +308,7 @@ async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db), identity
     data.username = "@" + identity.get("username", "no_username")
     u = await db.get(User, data.tg_id)
     if not u:
-        u = User(id=data.tg_id, username=data.username, nickname=data.nickname)
+        u = User(id=data.tg_id, username=data.username, nickname=data.nickname, selected_devices=1, daily_price=VPN_PRICES[1])
         db.add(u)
     else:
         u.username = data.username; u.nickname = data.nickname
@@ -331,6 +333,7 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
     return {"ok": True, "user": {
         "id": u.id, "username": u.username, "nickname": u.nickname,
         "balance": u.balance, "is_blocked": u.is_blocked,
+        "selected_devices": u.selected_devices, "daily_price": u.daily_price,
         "active_fixed_desc": u.active_fixed_desc,
         "active_fixed_expires": u.active_fixed_expires.isoformat() if u.active_fixed_expires else None,
         "active_fixed_devices": u.active_fixed_devices,
