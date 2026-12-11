@@ -15,10 +15,18 @@ function selectDailyPlan(devices, priceDay) {
 }
 
 // ===== ПОПОЛНЕНИЕ БАЛАНСА =====
+function formatTopupMoney(value) {
+    return Number(value).toLocaleString('ru-RU', {maximumFractionDigits: 2}) + ' ₽';
+}
 function topUpBalance() {
     if (appState.user.is_blocked) return tg.showAlert('Ваш аккаунт заблокирован!');
-    document.getElementById('topup-amount-input').value = '';
-    document.getElementById('topup-password-input').value = '';
+    const user = appState.user;
+    document.getElementById('topup-current-balance').textContent = Number(user.balance).toLocaleString('ru-RU', {minimumFractionDigits: 2, maximumFractionDigits: 2}) + ' ₽';
+    const eligible = (user.activeFixed && user.activeFixed.expires > Date.now()) || user.balance >= user.selectedPriceDay;
+    const status = document.getElementById('topup-status');
+    status.textContent = eligible ? '◉ Доступ по тарифу доступен' : '○ Недостаточно средств';
+    status.classList.toggle('eligible', Boolean(eligible));
+    setTopupAmount(300);
     document.getElementById('topup-modal').classList.add('open');
 }
 function closeTopupModal() {
@@ -26,32 +34,27 @@ function closeTopupModal() {
 }
 function setTopupAmount(a) {
     document.getElementById('topup-amount-input').value = a;
+    refreshTopupAmount();
 }
-async function confirmTopup() {
-    const amount = parseFloat(document.getElementById('topup-amount-input').value);
-    const password = document.getElementById('topup-password-input').value;
-    
-    if (isNaN(amount) || amount < 10) return tg.showAlert('Мин. сумма 10 ₽');
-    if (amount > 100000) return tg.showAlert('Макс. сумма 100 000 ₽');
-    if (!password) return tg.showAlert('Введите пароль!');
-
-    closeTopupModal();
-
-    try {
-        const res = await fetch('/api/user/balance', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({tg_id: appState.user.tg_id, amount, password: password})
-        });
-        const data = await res.json();
-        if (data.ok) {
-            appState.user.balance = data.balance;
-            updateUI();
-            loadTransactions();
-            tg.showAlert(`✅ Баланс пополнен на ${amount} ₽`);
-        } else {
-            tg.showAlert('❌ Ошибка: ' + (data.error || 'Не удалось пополнить'));
-        }
-    } catch(e) { tg.showAlert('Ошибка сети'); }
+function refreshTopupAmount() {
+    const input = document.getElementById('topup-amount-input');
+    const amount = input.valueAsNumber;
+    const valid = Number.isFinite(amount) && input.validity.valid && amount >= 10 && amount <= 100000;
+    document.querySelectorAll('.nc-topup-presets button').forEach(button => {
+        const selected = Number(button.dataset.amount) === amount;
+        button.classList.toggle('selected', selected);
+        button.setAttribute('aria-pressed', String(selected));
+    });
+    document.getElementById('topup-total').textContent = valid ? formatTopupMoney(amount) : '—';
+    const pay = document.getElementById('topup-pay');
+    pay.textContent = valid ? 'Пополнить на ' + formatTopupMoney(amount) : 'Введите сумму';
+    pay.disabled = !valid;
+}
+function confirmTopup() {
+    if (appState.user.is_blocked) return tg.showAlert('Ваш аккаунт заблокирован!');
+    const input = document.getElementById('topup-amount-input');
+    if (!input.validity.valid || !Number.isFinite(input.valueAsNumber)) return tg.showAlert('Введите сумму от 10 до 100 000 ₽');
+    tg.showAlert('Онлайн-оплата скоро будет доступна. Средства не списаны.');
 }
 
 // ===== ПОДКЛЮЧЕНИЕ VPN =====
