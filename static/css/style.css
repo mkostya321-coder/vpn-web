@@ -111,3 +111,15 @@ input, textarea, select { width: 100%; padding: 12px; background: rgba(0,0,0,0.5
 
 .footer { padding: 20px; text-align: center; font-size: 13px; color: var(--text-muted); border-top: 1px solid var(--border); margin-top: auto; }
 .footer a { color: var(--accent); text-decoration: none; font-weight: bold; }
+
+/* NC VPN — seasonal winter theme. Decorative layers never capture taps. */
+body { background-image: radial-gradient(ellipse at 50% 0%, #142735 0%, transparent 65%); }
+.card, .btn, .btn-main, .modal-content, .plan-btn, .menu-item, .nc-legal { background-image: radial-gradient(ellipse at 12% 0%, rgba(245,252,255,.82) 0 2px, transparent 3px), radial-gradient(ellipse at 38% 0%, rgba(226,245,255,.65) 0 3px, transparent 4px), radial-gradient(ellipse at 72% 0%, rgba(245,252,255,.8) 0 2px, transparent 3px), linear-gradient(to bottom, rgba(220,242,255,.28), transparent 7px); background-repeat:no-repeat; }
+.card, .modal-content, .nc-legal { border-top-color: #9ab8ca; }
+.header { padding-top: 21px; }
+.header::before { content:''; position:absolute; inset:0 0 auto; height:12px; pointer-events:none; background: radial-gradient(circle at 8px 7px,#ffe2a0 0 2px,transparent 4px) 0 0/48px 12px, radial-gradient(circle at 24px 9px,#a7e7ff 0 2px,transparent 4px) 0 0/48px 12px, radial-gradient(circle at 40px 6px,#ffaaa9 0 2px,transparent 4px) 0 0/48px 12px, repeating-linear-gradient(165deg,#426a60 0 2px,#183b36 2px 5px,transparent 5px 8px) 0 0/100% 4px no-repeat; filter:drop-shadow(0 0 3px #a5d7ed88); }
+body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:none; opacity:.22; background-image:radial-gradient(circle,#fff 0 1px,transparent 2px),radial-gradient(circle,#cceaff 0 1.5px,transparent 2.5px); background-size:97px 113px,173px 191px; background-position:0 0,40px 70px; animation:nc-snow 28s linear infinite; }
+@keyframes nc-snow { to { background-position:97px 226px,213px 452px; } }
+#wheelCanvas { border-radius:50%; box-shadow:0 0 0 2px #c5e8f4,0 0 14px #9edbff66,inset 0 0 10px #fff; filter:saturate(.83); max-width:100%; height:auto; }
+.wheel-container::after { content:''; position:absolute; top:0; left:50%; transform:translateX(-50%); width:min(300px,100%); aspect-ratio:1; border-radius:50%; pointer-events:none; z-index:5; box-shadow:inset 0 0 20px 4px #d4f4ff99; background:radial-gradient(ellipse at 25% 3%,#fff9 0 3%,transparent 9%),radial-gradient(ellipse at 75% 4%,#e0f7ff99 0 2%,transparent 8%); }
+@media(prefers-reduced-motion:reduce){body::after{animation:none;}}
