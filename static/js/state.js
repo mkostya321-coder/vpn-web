@@ -32,7 +32,7 @@ let appState = {
         balance: 0,
         is_blocked: false,
         selectedDevices: 1,
-        selectedPriceDay: 6,
+        selectedPriceDay: 5,
         activeFixed: null,
         activeFixedDevices: 1,
         activeDiscount: 0,
@@ -43,11 +43,16 @@ let appState = {
     allUsers: [],
     tariffs: [],
     dailyPlans: [
-        { devices: 1, priceDay: 6, priceMonth: 186 },
-        { devices: 2, priceDay: 7, priceMonth: 217 },
-        { devices: 3, priceDay: 8, priceMonth: 248 },
-        { devices: 4, priceDay: 8, priceMonth: 248, promo: true },
-        { devices: 5, priceDay: 9, priceMonth: 279 }
+        { devices: 1, priceDay: 5, priceMonth: 155 },
+        { devices: 2, priceDay: 6, priceMonth: 186 },
+        { devices: 3, priceDay: 7, priceMonth: 217 },
+        { devices: 4, priceDay: 7, priceMonth: 217, promo: true },
+        { devices: 5, priceDay: 8, priceMonth: 248 },
+        { devices: 6, priceDay: 9, priceMonth: 279 },
+        { devices: 7, priceDay: 10, priceMonth: 310 },
+        { devices: 8, priceDay: 11, priceMonth: 341 },
+        { devices: 9, priceDay: 12, priceMonth: 372 },
+        { devices: 10, priceDay: 13, priceMonth: 403 }
     ],
     wheelEnabled: true,
     wheelItems: [],
@@ -74,6 +79,8 @@ async function loadInitialData() {
         const dataUser = await resUser.json();
         if (dataUser.ok) {
             appState.user.balance = dataUser.user.balance;
+            const savedPlan = appState.dailyPlans.find(p => p.devices === dataUser.user.selected_devices);
+            if (savedPlan) { appState.user.selectedDevices = savedPlan.devices; appState.user.selectedPriceDay = savedPlan.priceDay; }
             appState.user.is_blocked = dataUser.user.is_blocked;
             appState.user.activeFixed = dataUser.user.active_fixed_expires 
                 ? { expires: new Date(dataUser.user.active_fixed_expires).getTime(), desc: dataUser.user.active_fixed_desc } 
