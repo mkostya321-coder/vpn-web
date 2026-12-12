@@ -205,3 +205,25 @@ async function cancelTariff() {
         } else tg.showAlert(data.error);
     });
 }
+
+function ncContentNode(tag, text, cls) {
+    const el = document.createElement(tag); if (text != null) el.textContent = text; if(cls) el.className=cls; return el;
+}
+const ncServerStatuses = {active:'Работает',maintenance:'На обслуживании',soon:'Скоро открытие',offline:'Недоступен'};
+function renderSubscriptionContent(c, root) {
+    root.replaceChildren();
+    for(const s of c.servers.filter(s=>s.visible)) {
+        const card=ncContentNode('div',null,'card nc-server-card');
+        card.append(ncContentNode('div',s.flag+'  '+s.country,'nc-server-country'),ncContentNode('strong',s.name),ncContentNode('p',s.description));
+        const status=ncContentNode('span','● '+ncServerStatuses[s.status],'nc-server-status'); status.dataset.status=s.status; card.append(status); root.append(card);
+    }
+    const grid=ncContentNode('div',null,'nc-benefit-grid');
+    for(const b of c.benefits) grid.append(ncContentNode('div',b.icon+' '+b.text));
+    root.append(grid,ncContentNode('p',c.terms,'nc-content-terms'));
+}
+async function openSubscriptionBenefits() {
+    const dialog=document.getElementById('nc-benefits'), root=document.getElementById('nc-sub-public');
+    document.getElementById('nc-sub-title').textContent='Преимущества подписки'; document.getElementById('nc-sub-slogan').textContent='NC VPN';
+    root.textContent='Загрузка…'; dialog.showModal();
+    try {const r=await fetch('/api/subscription-content',{cache:'no-store'}); const d=await r.json(); if(!r.ok||!d.ok) throw Error(); document.getElementById('nc-sub-title').textContent=d.content.title; document.getElementById('nc-sub-slogan').textContent=d.content.slogan; renderSubscriptionContent(d.content,root);} catch(e){root.textContent='Не удалось загрузить. Закройте и попробуйте снова.';}
+}
