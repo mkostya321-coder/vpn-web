@@ -93,6 +93,8 @@ async def lifespan(app: FastAPI):
         await db.commit()
     scheduler.add_job(daily_charge, 'cron', hour=0, minute=0)
     scheduler.add_job(sync_vpn_users, 'interval', seconds=60, max_instances=1, coalesce=True)
+    scheduler.add_job(nc_backup_job, "cron", hour="0,6,12,18", minute=0, max_instances=1, coalesce=True)
+    scheduler.add_job(nc_backup_startup, "date", run_date=datetime.now(timezone.utc)+timedelta(seconds=10))
     scheduler.start()
     yield
     scheduler.shutdown()
@@ -368,7 +370,7 @@ async def protect_api(request: Request, call_next):
         request.state.admin = admin
         request.state.permissions = permissions
         method = request.method
-        owner_only = path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
+        owner_only = path.startswith("/api/admin/backup") or path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
         privileged = (path.startswith("/api/admin/") and path not in ("/api/admin/login", "/api/admin/logout", "/api/admin/me")) or path == "/api/users/all" or (method != "GET" and (path.startswith("/api/tariffs") or path.startswith("/api/wheel_items")))
         if (owner_only and not owner) or (privileged and not admin):
             raise HTTPException(403, "Access denied")
@@ -994,3 +996,97 @@ async def block_user(data:BlockRequest, db:AsyncSession=Depends(get_db)):
     u.is_blocked=data.is_blocked
     await db.commit()
     return {"ok":True}
+
+
+# NC encrypted SQLite backups
+from pathlib import Path
+import sqlite3
+import tempfile
+from cryptography.fernet import Fernet
+from fastapi.responses import Response
+
+NC_BACKUP_DIR = Path('/data/nc_backups')
+nc_backup_lock = asyncio.Lock()
+nc_backup_error = None
+
+def nc_backup_cipher():
+    return Fernet(os.environ['NC_BACKUP_KEY'].encode('ascii'))
+
+def nc_backup_files():
+    return sorted(NC_BACKUP_DIR.glob('nc-*.sqlite.fernet'), reverse=True)
+
+def nc_backup_create():
+    cipher = nc_backup_cipher()
+    NC_BACKUP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = 'nc-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '.sqlite.fernet'
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = Path(tmp)/'snapshot.db'
+        from contextlib import closing
+        with closing(sqlite3.connect('file:/data/vpn_users.db?mode=ro', uri=True, timeout=15)) as src, closing(sqlite3.connect(snapshot)) as dst:
+            src.backup(dst, pages=128, sleep=.1)
+            if dst.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                raise RuntimeError('Integrity check failed')
+        encrypted = cipher.encrypt(snapshot.read_bytes())
+    target = NC_BACKUP_DIR/name
+    fd, temp = tempfile.mkstemp(dir=NC_BACKUP_DIR, prefix='.pending-')
+    try:
+        with os.fdopen(fd,'wb') as f:
+            f.write(encrypted); f.flush(); os.fsync(f.fileno())
+        os.replace(temp,target)
+    finally:
+        if os.path.exists(temp): os.unlink(temp)
+    for old in nc_backup_files():
+        if old != target and old.stat().st_mtime < time.time()-30*86400:
+            old.unlink()
+    return name
+
+async def nc_backup_job():
+    global nc_backup_error
+    async with nc_backup_lock:
+        try:
+            name = await asyncio.to_thread(nc_backup_create)
+            nc_backup_error = None
+            return name
+        except Exception as exc:
+            nc_backup_error = type(exc).__name__
+            print('NC backup failed:', nc_backup_error, flush=True)
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
+                    async with client.post('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendMessage',json={'chat_id':os.environ['OWNER_ID'],'text':'NC VPN: ошибка резервного копирования. Проверьте настройки и логи.'}) as r:
+                        if r.status != 200: print('NC backup alert failed',flush=True)
+            except Exception: print('NC backup alert failed',flush=True)
+            return None
+
+async def nc_backup_startup():
+    files = nc_backup_files()
+    if not files or time.time()-files[0].stat().st_mtime >= 21600:
+        await nc_backup_job()
+
+def nc_backup_owner(request):
+    if not is_owner(request.state.identity['id']): raise HTTPException(403,'Только владелец')
+
+@app.get('/api/admin/backup')
+async def nc_backup_status(request: Request):
+    nc_backup_owner(request)
+    try: nc_backup_cipher(); configured=True
+    except Exception: configured=False
+    job=scheduler.get_jobs()
+    next_run=next((j.next_run_time.isoformat() for j in job if j.func == nc_backup_job and j.next_run_time),None)
+    return {'ok':True,'configured':configured,'error':nc_backup_error,'next_run':next_run,'files':[{'name':f.name,'size':f.stat().st_size,'created':datetime.fromtimestamp(f.stat().st_mtime,timezone.utc).isoformat()} for f in nc_backup_files()]}
+
+@app.post('/api/admin/backup')
+async def nc_backup_manual(request: Request):
+    nc_backup_owner(request)
+    if nc_backup_lock.locked(): raise HTTPException(409,'Копирование уже выполняется')
+    name=await nc_backup_job()
+    if not name: raise HTTPException(503,'Ошибка копирования. Проверьте ключ и логи.')
+    return {'ok':True,'name':name}
+
+@app.get('/api/admin/backup/download')
+async def nc_backup_download(request: Request, name: str):
+    nc_backup_owner(request)
+    if not re.fullmatch(r'nc-\d{8}T\d{12}Z\.sqlite\.fernet',name): raise HTTPException(400,'Некорректное имя')
+    async with nc_backup_lock:
+        path=NC_BACKUP_DIR/name
+        if not path.is_file(): raise HTTPException(404,'Копия не найдена')
+        return Response(path.read_bytes(),media_type='application/octet-stream',headers={'Content-Disposition':f'attachment; filename="{name}"','Cache-Control':'no-store'})
