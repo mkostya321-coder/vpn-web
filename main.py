@@ -1090,3 +1090,39 @@ async def nc_backup_download(request: Request, name: str):
         path=NC_BACKUP_DIR/name
         if not path.is_file(): raise HTTPException(404,'Копия не найдена')
         return Response(path.read_bytes(),media_type='application/octet-stream',headers={'Content-Disposition':f'attachment; filename="{name}"','Cache-Control':'no-store'})
+
+
+nc_backup_send_lock = asyncio.Lock()
+
+@app.post('/api/admin/backup/send')
+async def nc_backup_send(request: Request, name: str):
+    nc_backup_owner(request)
+    if not re.fullmatch(r'nc-\d{8}T\d{12}Z\.sqlite\.fernet', name):
+        raise HTTPException(400, 'Некорректное имя')
+    if nc_backup_send_lock.locked():
+        raise HTTPException(409, 'Отправка уже выполняется')
+    async with nc_backup_send_lock:
+        async with nc_backup_lock:
+            path = NC_BACKUP_DIR / name
+            if not path.is_file():
+                raise HTTPException(404, 'Копия не найдена')
+            if path.stat().st_size > 50_000_000:
+                raise HTTPException(413, 'Файл слишком большой для Telegram')
+            payload = path.read_bytes()
+        token = os.getenv('BOT_TOKEN')
+        if not token:
+            raise HTTPException(503, 'BOT_TOKEN не настроен')
+        form = aiohttp.FormData()
+        form.add_field('chat_id', str(request.state.identity['id']))
+        form.add_field('caption', 'NC VPN — зашифрованная резервная копия. Храните ключ отдельно.')
+        form.add_field('document', payload, filename=name, content_type='application/octet-stream')
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as client:
+                async with client.post(f'https://api.telegram.org/bot{token}/sendDocument', data=form) as response:
+                    result = await response.json(content_type=None)
+                    if response.status != 200 or not result.get('ok'):
+                        raise RuntimeError('Telegram rejected document')
+        except Exception as exc:
+            print('NC backup delivery failed:', type(exc).__name__, flush=True)
+            raise HTTPException(502, 'Не удалось отправить файл. Откройте чат с ботом и попробуйте снова.') from None
+        return {'ok': True}
