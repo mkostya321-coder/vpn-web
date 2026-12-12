@@ -81,6 +81,8 @@ async def lifespan(app: FastAPI):
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_subscription_content (id INTEGER PRIMARY KEY CHECK(id=1), content TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_daily_runs (day TEXT PRIMARY KEY)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_notification_state (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_admin_acl (admin_id INTEGER PRIMARY KEY, tg_id INTEGER UNIQUE NOT NULL, permissions TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_admin_audit (id INTEGER PRIMARY KEY, actor INTEGER NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP)"))
         await db.commit()
     async with async_session() as db:
         for devices, price in VPN_PRICES.items():
@@ -325,6 +327,22 @@ def verified_telegram_user(x_telegram_init_data: str = Header(default="")):
 
 # Authorization for all API routes. Admin sessions are memory-only.
 admin_sessions = {}
+login_attempts = {}
+PERMS = {"users", "add", "set", "block", "grant", "tariffs", "promos", "wheel", "cooldown", "subscription"}
+
+def required_permission(path, method):
+    if path == "/api/users/all": return "users"
+    if path.startswith("/api/tariffs"): return "tariffs"
+    if path.startswith("/api/wheel_items"): return "wheel"
+    if path.endswith("/add_balance"): return "add"
+    if path.endswith("/set_balance"): return "set"
+    if path.endswith("/block"): return "block"
+    if path.endswith(("/grant_tariff", "/cancel_tariff")): return "grant"
+    if "cooldown" in path: return "cooldown"
+    if "promos" in path: return "promos" if method != "GET" or "/user_promos/" not in path else "users"
+    if path.endswith("/subscription-content"): return "subscription"
+    return None
+
 
 @app.middleware("http")
 async def protect_api(request: Request, call_next):
@@ -338,22 +356,32 @@ async def protect_api(request: Request, call_next):
         session_token = request.headers.get("X-NC-Admin-Session", "")
         session = admin_sessions.get(session_token)
         admin = owner
+        permissions = set()
         if session and session[0] == uid and session[2] > time.time():
             async with async_session() as db:
                 account = await db.get(Admin, session[1])
-                admin = admin or bool(account and account.tg_username == identity.get("username", "").lower())
+                acl = (await db.execute(text("SELECT tg_id, permissions FROM nc_admin_acl WHERE admin_id=:id"), {"id":session[1]})).first()
+                if account and acl and acl[0] == uid:
+                    admin = True
+                    permissions = set(json.loads(acl[1]))
         request.state.identity = identity
         request.state.admin = admin
+        request.state.permissions = permissions
         method = request.method
-        owner_only = path in ("/api/admin/list", "/api/admin/create") or bool(re.fullmatch(r"/api/admin/\d+", path))
-        privileged = (path.startswith("/api/admin/") and path not in ("/api/admin/login", "/api/admin/logout")) or path == "/api/users/all" or (method != "GET" and (path.startswith("/api/tariffs") or path.startswith("/api/wheel_items")))
+        owner_only = path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
+        privileged = (path.startswith("/api/admin/") and path not in ("/api/admin/login", "/api/admin/logout", "/api/admin/me")) or path == "/api/users/all" or (method != "GET" and (path.startswith("/api/tariffs") or path.startswith("/api/wheel_items")))
         if (owner_only and not owner) or (privileged and not admin):
             raise HTTPException(403, "Access denied")
+        if privileged and not owner:
+            permission = required_permission(path, method)
+            if permission not in permissions:
+                raise HTTPException(403, "Недостаточно прав")
         if path == "/api/user/balance" and not owner:
             raise HTTPException(403, "Test topup is owner-only")
         match = re.fullmatch(r"/api/(?:user|owner/check)/(\d+)(?:/transactions)?", path)
-        if match and int(match.group(1)) != uid and not admin:
+        if match and int(match.group(1)) != uid and not owner:
             raise HTTPException(403, "Telegram ID mismatch")
+        data = {}
         if method in ("POST", "PUT", "PATCH"):
             body = await request.body()
             if body:
@@ -369,6 +397,19 @@ async def protect_api(request: Request, call_next):
                 for key in ("amount", "new_balance", "balance_bonus"):
                     if key in data and (type(data[key]) not in (int, float) or not math.isfinite(data[key]) or not 0 <= data[key] <= 1000000):
                         raise HTTPException(400, "Invalid amount")
+        if path == "/api/promo/activate" and data.get("user_id") != uid and not owner and "promos" not in permissions:
+            raise HTTPException(403, "Недостаточно прав")
+        if path == "/api/admin/set_balance" and not owner:
+            async with async_session() as db:
+                target = await db.get(User, data.get("tg_id"))
+                if target and target.is_blocked != data.get("is_blocked"):
+                    raise HTTPException(403, "Используйте отдельную блокировку")
+        audited = method != "GET" and (privileged or path == "/api/user/balance" or (path == "/api/promo/activate" and data.get("user_id") != uid))
+        if audited:
+            safe = {k:v for k,v in data.items() if k in {"tg_id","user_id","amount","new_balance","is_blocked","tariff_id","code","admin_id","permissions"}}
+            async with async_session() as db:
+                await db.execute(text("INSERT INTO nc_admin_audit(actor,action,details) VALUES (:a,:p,:d)"), {"a":uid,"p":method+" "+path,"d":json.dumps(safe,ensure_ascii=False)})
+                await db.commit()
         return await call_next(request)
     except HTTPException as exc:
         return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
@@ -446,13 +487,13 @@ async def admin_add_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_
     return {"ok": True, "balance": u.balance if u else 0}
 
 @app.post("/api/admin/set_balance")
-async def admin_set_balance(data: AdminUserUpdate, db: AsyncSession = Depends(get_db)):
+async def admin_set_balance(data: AdminUserUpdate, request: Request, db: AsyncSession = Depends(get_db)):
     await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
     if u:
         diff = data.new_balance - u.balance
         u.balance = data.new_balance
-        u.is_blocked = data.is_blocked
+        if is_owner(request.state.identity["id"]): u.is_blocked = data.is_blocked
         await add_transaction(db, u.id, diff, "admin_set")
         await db.commit()
     return {"ok": True, "balance": u.balance if u else 0}
@@ -794,22 +835,28 @@ async def check_owner(tg_id: int):
 @app.post("/api/admin/login")
 async def admin_login(data: AdminLoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
     identity = request.state.identity
-    username = identity.get("username", "").lower()
-    if not username or username != data.tg_username.lstrip('@').lower():
-        return {"ok": False, "error": "Access denied"}
-    res = await db.execute(select(Admin).where(Admin.tg_username == username, Admin.login == data.login.strip()))
-    admin = res.scalars().first()
+    uid = identity["id"]
+    now = time.time()
+    for key, value in list(login_attempts.items()):
+        if value[1] <= now: login_attempts.pop(key, None)
+    count, until = login_attempts.get(uid, (0, now+900))
+    if count >= 5: raise HTTPException(429, "Повторите через 15 минут")
+    login_attempts[uid] = (count+1, until)
+    acl = (await db.execute(text("SELECT admin_id,permissions FROM nc_admin_acl WHERE tg_id=:id"), {"id":uid})).first()
+    admin = await db.get(Admin, acl[0]) if acl else None
+    if admin and admin.login != data.login.strip(): admin = None
     if not admin or not check_admin_password(data.password.strip(), admin.password):
         return {"ok": False, "error": "Неверные данные"}
     if not admin.password.startswith("pbkdf2$"):
         admin.password = hash_admin_password(data.password.strip())
         await db.commit()
+    login_attempts.pop(uid, None)
     token = secrets.token_urlsafe(32)
     for key, value in list(admin_sessions.items()):
         if value[2] <= time.time() or value[0] == identity["id"]:
             admin_sessions.pop(key, None)
     admin_sessions[token] = (identity["id"], admin.id, time.time() + 3600)
-    return {"ok": True, "name": admin.name, "session": token}
+    return {"ok": True, "name": admin.name, "session": token, "permissions": json.loads(acl[1])}
 
 @app.post("/api/admin/logout")
 async def admin_logout(request: Request):
@@ -835,7 +882,8 @@ def check_admin_password(password, stored):
 async def list_admins(requester_id: int, db: AsyncSession = Depends(get_db)):
     if not is_owner(requester_id): return {"ok": False, "error": "Доступ запрещен"}
     res = await db.execute(select(Admin))
-    return {"ok": True, "admins": [{"id": a.id, "name": a.name, "tg_username": a.tg_username, "login": a.login} for a in res.scalars().all()]}
+    acl = {r[0]:r for r in (await db.execute(text("SELECT admin_id,tg_id,permissions FROM nc_admin_acl"))).all()}
+    return {"ok": True, "admins": [{"id": a.id, "name": a.name, "tg_username": a.tg_username, "login": a.login, "tg_id":acl[a.id][1] if a.id in acl else None, "permissions":json.loads(acl[a.id][2]) if a.id in acl else ["users"]} for a in res.scalars().all()]}
 
 @app.post("/api/admin/create")
 async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_db)):
@@ -850,7 +898,10 @@ async def create_admin(data: AdminCreateRequest, db: AsyncSession = Depends(get_
 @app.delete("/api/admin/{admin_id}")
 async def delete_admin(admin_id: int, requester_id: int, db: AsyncSession = Depends(get_db)):
     if not is_owner(requester_id): return {"ok": False, "error": "Доступ запрещен"}
+    await db.execute(text("DELETE FROM nc_admin_acl WHERE admin_id=:id"),{"id":admin_id})
     await db.execute(delete(Admin).where(Admin.id == admin_id))
+    for token, session in list(admin_sessions.items()):
+        if session[1]==admin_id: admin_sessions.pop(token,None)
     await db.commit()
     return {"ok": True}
 
@@ -902,3 +953,44 @@ async def save_subscription_content(data: SubscriptionContent, request: Request,
     await db.execute(text("INSERT INTO nc_subscription_content(id,content) VALUES (1,:content) ON CONFLICT(id) DO UPDATE SET content=excluded.content"), {"content":raw})
     await db.commit()
     return {"ok": True}
+
+
+class AdminACL(BaseModel):
+    admin_id: int
+    tg_id: int
+    permissions: List[str]
+
+@app.get("/api/admin/me")
+async def admin_me(request: Request):
+    return {"ok":True,"permissions":sorted(PERMS if is_owner(request.state.identity["id"]) else request.state.permissions)}
+
+@app.post("/api/admin/acl")
+async def save_acl(data: AdminACL, db: AsyncSession = Depends(get_db)):
+    if data.tg_id <= 0 or not set(data.permissions) <= PERMS: raise HTTPException(400,"Некорректные права")
+    await db.execute(text("BEGIN IMMEDIATE"))
+    if not await db.get(Admin,data.admin_id): raise HTTPException(404,"Администратор не найден")
+    other = (await db.execute(text("SELECT admin_id FROM nc_admin_acl WHERE tg_id=:id AND admin_id!=:a"),{"id":data.tg_id,"a":data.admin_id})).first()
+    if other: raise HTTPException(409,"Telegram ID уже занят")
+    await db.execute(text("INSERT INTO nc_admin_acl(admin_id,tg_id,permissions) VALUES (:a,:t,:p) ON CONFLICT(admin_id) DO UPDATE SET tg_id=excluded.tg_id,permissions=excluded.permissions"),{"a":data.admin_id,"t":data.tg_id,"p":json.dumps(data.permissions)})
+    await db.commit()
+    for token, session in list(admin_sessions.items()):
+        if session[1]==data.admin_id: admin_sessions.pop(token,None)
+    return {"ok":True}
+
+@app.get("/api/admin/audit")
+async def audit(db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(text("SELECT actor,action,details,created FROM nc_admin_audit ORDER BY id DESC LIMIT 200"))).mappings().all()
+    return {"ok":True,"items":[dict(r) for r in rows]}
+
+class BlockRequest(BaseModel):
+    tg_id:int
+    is_blocked:bool
+
+@app.post("/api/admin/block")
+async def block_user(data:BlockRequest, db:AsyncSession=Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
+    u=await db.get(User,data.tg_id)
+    if not u: raise HTTPException(404,"Пользователь не найден")
+    u.is_blocked=data.is_blocked
+    await db.commit()
+    return {"ok":True}
