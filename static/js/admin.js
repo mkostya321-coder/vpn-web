@@ -470,15 +470,39 @@ const ncMoney = n => Number(n||0).toLocaleString('ru-RU',{minimumFractionDigits:
 async function loadNcAnalytics(){
  const root=document.getElementById('nc-analytics-results'); root.textContent='Загрузка…';
  try {
- const r=await fetch('/api/admin/analytics?period='+document.getElementById('nc-analytics-period').value); const d=await r.json(); if(!r.ok||!d.ok)throw Error(); ncAnalyticsData=d;
+ const r=await fetch('/api/admin/analytics?period='+document.getElementById('nc-analytics-period').value+'&full='+document.getElementById('nc-analytics-full').checked); const d=await r.json(); if(!r.ok||!d.ok)throw Error(); ncAnalyticsData=d;
  const t=d.totals, expenses=d.expenses.reduce((n,x)=>n+x.amount/100,0), paid=t.payment_confirmed||0;
  const metrics=[['Реальные пополнения',paid],['Расходы компании',expenses],['Денежный результат',paid-expenses],['Баланс клиентов',d.balance],['Баланс сотрудников',d.staff_balance],['Ежедневные списания',-(t.daily_charge||0)],['Покупки тарифов',-(t.tariff_buy||0)],['Выигрыши',t.wheel_win||0],['Промокоды',t.promo_bonus||0],['Ручные пополнения',t.admin_add||0],['Ручные изменения (нетто)',t.admin_set||0],['Тестовые пополнения',t.topup||0],['Возвраты на баланс',t.tariff_cancel||0]];
  root.innerHTML='<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+metrics.map(([k,v])=>`<div class="card" style="padding:12px;margin:0"><small>${k}</small><h3 style="overflow-wrap:anywhere;margin-top:8px">${ncMoney(v)}</h3></div>`).join('')+'</div><div class="card" style="margin-top:12px">Всего: '+d.total+' · Активные по балансу/тарифу: '+d.active+' · Неактивные: '+d.inactive+' · Заблокированы: '+d.blocked+'</div><div class="card"><h3>Динамика операций</h3><div id="nc-analytics-chart"></div></div><div class="card"><h3>Расходы</h3>'+d.expenses.map(x=>`<p>${ncAdminEscape(x.day)} · ${ncAdminEscape(x.label)} — ${ncMoney(x.amount/100)}</p>`).join('')+'</div>';
  const chart=document.getElementById('nc-analytics-chart'), points=d.series.slice(-90), max=Math.max(1,...points.flatMap(x=>[x.payments,x.charges]));
  chart.innerHTML=points.map(x=>`<div style="margin:8px 0"><small>${x.day} · ${ncMoney(x.payments)} / ${ncMoney(x.charges)}</small><div style="height:5px;background:#34c759;width:${100*x.payments/max}%"></div><div style="height:5px;background:#007aff;width:${100*x.charges/max}%"></div></div>`).join('')||'Нет операций';
- document.getElementById('nc-analytics-owner').style.display=appState.isOwner?'block':'none'; renderNcAnalyticsStaff();
+ document.getElementById('nc-analytics-owner').style.display=appState.isOwner?'block':'none'; renderNcAnalyticsStaff(); renderNcResetDates(d);
  }catch(e){ncAnalyticsData=null;root.textContent='Не удалось загрузить статистику';}
 }
 function renderNcAnalyticsStaff(){const root=document.getElementById('nc-analytics-staff');root.replaceChildren();if(!ncAnalyticsData)return;const q=document.getElementById('nc-analytics-search').value.toLowerCase().replace(/^@/,'');for(const u of ncAnalyticsData.users.filter(u=>u.excluded||(u.username||'').toLowerCase().replace(/^@/,'').includes(q))){const l=document.createElement('label');l.style.cssText='display:flex;align-items:center;gap:8px;margin:10px 0';const c=document.createElement('input');c.type='checkbox';c.style.cssText='width:auto;margin:0';c.checked=u.excluded;c.onchange=async()=>{c.disabled=true;try{const r=await fetch('/api/admin/analytics/exclusion',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:u.id,excluded:c.checked})});if(!r.ok)throw Error();await loadNcAnalytics();}catch(e){c.checked=!c.checked;c.disabled=false;}};l.append(c,document.createTextNode((u.username||'Без username')+' · '+u.id));root.append(l);}}
 async function ncAddExpense(){try{const r=await fetch('/api/admin/analytics/expense',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label:document.getElementById('nc-expense-label').value,amount:Number(document.getElementById('nc-expense-amount').value),day:document.getElementById('nc-expense-day').value})});if(r.ok){document.getElementById('nc-expense-amount').value='';await loadNcAnalytics();}}catch(e){}}
 function ncExportAnalytics(){if(!ncAnalyticsData)return;const d=ncAnalyticsData;const blob=new Blob([JSON.stringify({period:document.getElementById('nc-analytics-period').value,...d,users:undefined},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='nc-analytics.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}
+
+function renderNcResetDates(d){
+ const root=document.getElementById('nc-reset-dates'); root.replaceChildren();
+ const resets=d.resets||{};
+ for(const c of document.querySelectorAll('#nc-reset-options input')){
+  const r=resets[c.value]; if(!r)continue;
+  const line=document.createElement('div'); line.textContent=c.parentElement.textContent.trim()+': '+new Date(r.reset_at).toLocaleString('ru-RU'); root.append(line);
+ }
+ if(!root.childNodes.length)root.textContent='Сбросов пока не было';
+}
+async function ncResetAnalytics(){
+ if(!appState.isOwner)return;
+ const b=document.getElementById('nc-reset-submit');
+ const kinds=Array.from(document.querySelectorAll('#nc-reset-options input:checked'),c=>c.value);
+ if(!kinds.length)return tg.showAlert('Выберите показатели');
+ b.disabled=true;
+ tg.showConfirm('Обнулить выбранные показатели ('+kinds.length+')? Балансы и история сохранятся.',async ok=>{
+  try{if(!ok)return;
+   const r=await fetch('/api/admin/analytics/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kinds})});
+   const d=await r.json(); if(!r.ok||!d.ok)throw Error(d.error||d.detail||'Ошибка сброса');
+   document.getElementById('nc-analytics-full').checked=false; await loadNcAnalytics(); tg.showAlert('Статистика сброшена');
+  }catch(e){tg.showAlert(e.message||'Ошибка сети');}finally{b.disabled=false;}
+ });
+}
