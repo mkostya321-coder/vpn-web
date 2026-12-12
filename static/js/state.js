@@ -75,6 +75,9 @@ async function loadInitialData() {
         });
 
         if (!syncResponse.ok) throw new Error("Telegram authorization failed");
+        const synced = await syncResponse.json();
+        if (!synced.ok || typeof synced.username !== "string") throw new Error("Username sync failed");
+        appState.user.tg_username = synced.username;
         const ownerRes = await fetch(`/api/owner/check/${appState.user.tg_id}`);
         const ownerData = await ownerRes.json();
         if (ownerData.ok) appState.isOwner = ownerData.is_owner;
@@ -107,7 +110,8 @@ async function loadInitialData() {
         drawWheel();
         updateCooldownUI();
         loadTransactions();
-    } catch(e) { console.error(e); }
+        return true;
+    } catch(e) { console.error(e); return false; }
 }
 
 async function loadTransactions() {
@@ -160,12 +164,23 @@ function toggleAllWheel() {
     updateUI();
 }
 
-function closeWelcome() {
-    document.getElementById('welcome-screen').style.opacity = '0';
-    setTimeout(() => {
-        document.getElementById('welcome-screen').style.display = 'none';
-        loadInitialData();
-    }, 500);
+async function closeWelcome() {
+    const screen = document.getElementById('welcome-screen');
+    const button = screen.querySelector('.btn-main');
+    if (button.disabled) return;
+    button.disabled = true;
+    button.textContent = 'Загрузка...';
+    try {
+        if (!(await loadInitialData())) {
+            tg.showAlert('Не удалось загрузить профиль. Попробуйте ещё раз.');
+            return;
+        }
+        screen.style.opacity = '0';
+        setTimeout(() => { screen.style.display = 'none'; }, 500);
+    } finally {
+        button.disabled = false;
+        button.textContent = 'Продолжить';
+    }
 }
 
 function toggleMenu() {
