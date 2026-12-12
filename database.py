@@ -26,6 +26,8 @@ class User(Base):
     active_fixed_desc: Mapped[str] = mapped_column(nullable=True)
     active_fixed_expires: Mapped[datetime] = mapped_column(nullable=True)
     active_fixed_devices: Mapped[int] = mapped_column(nullable=True)
+    fixed_paid: Mapped[float] = mapped_column(nullable=True)
+    fixed_days: Mapped[int] = mapped_column(nullable=True)
     last_spin: Mapped[datetime] = mapped_column(nullable=True)
 
 class Tariff(Base):
@@ -90,6 +92,10 @@ async def init_db():
         # --- МИГРАЦИИ ДЛЯ СТАРЫХ БАЗ ---
         result = await conn.execute(text("PRAGMA table_info(users)"))
         cols = [row[1] for row in result.fetchall()]
+        if 'fixed_paid' not in cols:
+            await conn.execute(text('ALTER TABLE users ADD COLUMN fixed_paid FLOAT'))
+        if 'fixed_days' not in cols:
+            await conn.execute(text('ALTER TABLE users ADD COLUMN fixed_days INTEGER'))
         if 'is_blocked' not in cols:
             await conn.execute(text("ALTER TABLE users ADD COLUMN is_blocked BOOLEAN DEFAULT 0"))
         if 'active_fixed_devices' not in cols:
@@ -109,33 +115,33 @@ async def init_db():
             
         print("Проверка базы данных завершена.")
 
-        # Заполнение дефолтными данными
-        from sqlalchemy import select
-        async with async_session() as session:
-            res = await session.execute(select(Tariff))
-            if not res.scalars().first():
-                session.add(Tariff(price=350, desc='3 Месяца на 4 устройства', days=90, devices=4, limit_count=10))
-                session.add(Tariff(price=500, desc='1 Год на 5 устройств', days=365, devices=5, limit_count=5))
-                await session.commit()
-            
-            res = await session.execute(select(WheelItem))
-            if not res.scalars().first():
-                items = [
-                    WheelItem(label='186₽', color='#ff3b30', value=186, order=0, prize_type='topup'),
-                    WheelItem(label='Lose', color='#555555', value=0, order=1, prize_type='topup'),
-                    WheelItem(label='6₽', color='#34c759', value=6, order=2, prize_type='topup'),
-                    WheelItem(label='Lose', color='#555555', value=0, order=3, prize_type='topup'),
-                    WheelItem(label='10₽', color='#007aff', value=10, order=4, prize_type='topup'),
-                    WheelItem(label='Lose', color='#555555', value=0, order=5, prize_type='topup'),
-                    WheelItem(label='6₽', color='#34c759', value=6, order=6, prize_type='topup'),
-                    WheelItem(label='50₽', color='#ff2d55', value=50, order=7, prize_type='topup'),
-                    WheelItem(label='Lose', color='#555555', value=0, order=8, prize_type='topup'),
-                    WheelItem(label='6₽', color='#34c759', value=6, order=9, prize_type='topup'),
-                    WheelItem(label='10₽', color='#007aff', value=10, order=10, prize_type='topup'),
-                    WheelItem(label='Lose', color='#555555', value=0, order=11, prize_type='topup'),
-                ]
-                session.add_all(items)
-                await session.commit()
+    # Заполнение дефолтными данными
+    from sqlalchemy import select
+    async with async_session() as session:
+        res = await session.execute(select(Tariff))
+        if not res.scalars().first():
+            session.add(Tariff(price=350, desc='3 Месяца на 4 устройства', days=90, devices=4, limit_count=10))
+            session.add(Tariff(price=500, desc='1 Год на 5 устройств', days=365, devices=5, limit_count=5))
+            await session.commit()
+        
+        res = await session.execute(select(WheelItem))
+        if not res.scalars().first():
+            items = [
+                WheelItem(label='186₽', color='#ff3b30', value=186, order=0, prize_type='topup'),
+                WheelItem(label='Lose', color='#555555', value=0, order=1, prize_type='topup'),
+                WheelItem(label='6₽', color='#34c759', value=6, order=2, prize_type='topup'),
+                WheelItem(label='Lose', color='#555555', value=0, order=3, prize_type='topup'),
+                WheelItem(label='10₽', color='#007aff', value=10, order=4, prize_type='topup'),
+                WheelItem(label='Lose', color='#555555', value=0, order=5, prize_type='topup'),
+                WheelItem(label='6₽', color='#34c759', value=6, order=6, prize_type='topup'),
+                WheelItem(label='50₽', color='#ff2d55', value=50, order=7, prize_type='topup'),
+                WheelItem(label='Lose', color='#555555', value=0, order=8, prize_type='topup'),
+                WheelItem(label='6₽', color='#34c759', value=6, order=9, prize_type='topup'),
+                WheelItem(label='10₽', color='#007aff', value=10, order=10, prize_type='topup'),
+                WheelItem(label='Lose', color='#555555', value=0, order=11, prize_type='topup'),
+            ]
+            session.add_all(items)
+            await session.commit()
 
 async def get_db():
     async with async_session() as session:
