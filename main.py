@@ -77,6 +77,7 @@ async def daily_charge():
 async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_history (stamp INTEGER PRIMARY KEY, cpu REAL, ram REAL NOT NULL, rx REAL, tx REAL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor (id INTEGER PRIMARY KEY CHECK(id=1), stamp INTEGER NOT NULL, payload TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_events (id INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, state TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_alert (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)"))
@@ -1274,6 +1275,15 @@ class NCMonitorSample(BaseModel):
     cores: int
     services: dict[str, str]
 
+def nc_monitor_rates(now, data, prev):
+    if not prev:
+        return None, None
+    dt = now - prev[0]
+    old = json.loads(prev[1])
+    if not 5 <= dt <= 180 or data["uptime"] < old["uptime"] or abs(data["uptime"]-old["uptime"]-dt)>15:
+        return None, None
+    return tuple(round((data[k]-old[k])*8/dt/1_000_000, 3) if data[k]>=old[k] else None for k in ("rx","tx"))
+
 @app.post("/monitor/ingest")
 async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
     key = os.getenv("NC_MONITOR_KEY", "")
@@ -1287,7 +1297,14 @@ async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
     if len(sample.services) > 20 or any(len(k)>80 or v not in ("running", "stopped", "unknown") for k,v in sample.services.items()):
         raise HTTPException(400, "Invalid services")
     async with async_session() as db:
-        await db.execute(text("INSERT INTO nc_monitor VALUES (1,:t,:p) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"), {"t":int(time.time()),"p":json.dumps(data)})
+        await db.execute(text("BEGIN IMMEDIATE"))
+        now = int(time.time())
+        prev = (await db.execute(text("SELECT stamp,payload FROM nc_monitor WHERE id=1"))).first()
+        rx, tx = nc_monitor_rates(now, data, prev)
+        data.update(rx_mbps=rx, tx_mbps=tx)
+        await db.execute(text("INSERT OR REPLACE INTO nc_monitor_history VALUES (:t,:cpu,:ram,:rx,:tx)"), {"t":now,"cpu":sample.cpu,"ram":100*sample.ram_used/sample.ram_total,"rx":rx,"tx":tx})
+        await db.execute(text("DELETE FROM nc_monitor_history WHERE stamp < :cut"), {"cut":now-7*86400})
+        await db.execute(text("INSERT INTO nc_monitor VALUES (1,:t,:p) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"), {"t":now,"p":json.dumps(data)})
         await db.commit()
     return {"ok":True}
 
@@ -1307,6 +1324,11 @@ async def nc_monitor_snapshot(db):
 async def nc_monitor_view():
     async with async_session() as db:
         result=await nc_monitor_snapshot(db)
+        cutoff=int(time.time())-86400
+        rows=(await db.execute(text("SELECT stamp/300*300 AS stamp, AVG(cpu) AS cpu, AVG(ram) AS ram, AVG(rx) AS rx, AVG(tx) AS tx FROM nc_monitor_history WHERE stamp>=:cut GROUP BY stamp/300 ORDER BY stamp/300"), {"cut":cutoff})).all()
+        result["history"]=[dict(r._mapping) for r in rows]
+        stats=(await db.execute(text("SELECT COUNT(*) AS count, AVG(cpu) AS cpu_avg, MAX(cpu) AS cpu_max, AVG(ram) AS ram_avg, MAX(ram) AS ram_max, AVG(rx) AS rx_avg, MAX(rx) AS rx_max, AVG(tx) AS tx_avg, MAX(tx) AS tx_max FROM nc_monitor_history WHERE stamp>=:cut"), {"cut":cutoff})).first()
+        result["stats"]=dict(stats._mapping)
         result["events"]=[dict(r._mapping) for r in (await db.execute(text("SELECT stamp,state FROM nc_monitor_events ORDER BY id DESC LIMIT 30"))).all()]
     return result
 
