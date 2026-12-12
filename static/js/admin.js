@@ -507,6 +507,16 @@ async function ncResetAnalytics(){
  });
 }
 
+function ncMonitorChart(history, key, label, unit, fixedMax, color){
+ const now=Math.floor(Date.now()/1000), start=now-86400;
+ const points=history.filter(p=>Number.isFinite(p[key]));
+ const max=fixedMax||Math.max(1,...points.map(p=>p[key]));
+ const x=p=>Math.max(0,Math.min(300,(p.stamp-start)/86400*300));
+ const y=p=>100-Math.max(0,Math.min(100,p[key]/max*100));
+ let path='',prev=null;
+ for(const p of points){path+=(prev&&p.stamp-prev.stamp<=300?' L':' M')+x(p).toFixed(2)+' '+y(p).toFixed(2);prev=p;}
+ return `<div style="margin:18px 0"><b>${label}</b><small style="float:right">${max.toFixed(1)} ${unit}</small><svg viewBox="0 0 300 100" width="100%" height="100" preserveAspectRatio="none" style="background:#ffffff08;border-bottom:1px solid var(--border)"><path d="M0 50 H300" stroke="#ffffff22"/><path d="${path}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/>${points.map(p=>`<circle cx="${x(p)}" cy="${y(p)}" r="1.5" fill="${color}"/>`).join('')}</svg><small style="color:var(--text-muted)">${points.length?'−24 ч. · Сейчас':'Ожидание данных'}</small></div>`;
+}
 async function loadNcMonitoring(){
  const root=document.getElementById('nc-monitor-results');
  try{const r=await fetch('/api/admin/monitoring');if(!r.ok)throw Error();const d=await r.json();
@@ -514,6 +524,10 @@ async function loadNcMonitoring(){
  root.innerHTML='<div class="card"><h3>'+({waiting:'Ожидание агента',stale:'Нет свежих данных',warning:'Внимание',online:'Телеметрия поступает'}[d.state]||'Неизвестно')+'</h3>'+ (d.stamp?'<p>Обновлено: '+new Date(d.stamp*1000).toLocaleString()+'</p>':'')+'</div>';
  if(s){const metric=(name,pct,detail)=>`<div style="margin:14px 0">${name}: ${detail}<div style="background:var(--border);height:7px;border-radius:8px;margin-top:6px"><div style="background:var(--accent);height:7px;border-radius:8px;width:${Math.max(0,Math.min(100,pct))}%"></div></div></div>`;
  root.innerHTML+='<div class="card">'+metric('CPU · '+s.cores+' vCPU',s.cpu||0,s.cpu===null?'Нет данных':s.cpu.toFixed(1)+'%')+metric('RAM',100*s.ram_used/s.ram_total,gib(s.ram_used)+' / '+gib(s.ram_total))+metric('Диск',100*s.disk_used/s.disk_total,gib(s.disk_used)+' / '+gib(s.disk_total))+'<p>RX: '+gib(s.rx)+' · TX: '+gib(s.tx)+'</p><small>Счётчики интерфейсов с запуска, не только VPN.</small><p>Uptime: '+Math.floor(s.uptime/3600)+' ч.</p><p>Пользователи онлайн: нет данных</p></div><div class="card"><h3>Контейнеры</h3>'+Object.entries(s.services).map(([k,v])=>'<p>'+esc(k)+': '+esc(v)+'</p>').join('')+'<small>Статус процесса не гарантирует доступность VPN.</small></div>';}
+ const fmt=n=>Number.isFinite(n)?n.toFixed(2):'—';
+ if(s)root.innerHTML+=`<div class="card"><h3>Скорость сети</h3><p style="margin-top:12px">↓ RX: ${fmt(d.state==='stale'?null:s.rx_mbps)} Мбит/с</p><p>↑ TX: ${fmt(d.state==='stale'?null:s.tx_mbps)} Мбит/с</p><small>Средняя скорость между отправками агента, весь VPS.</small></div>`;
+ const history=d.history||[], stats=d.stats||{};
+ root.innerHTML+='<div class="card"><h3>Нагрузка за 24 часа</h3><small>Средние значения за 5 минут. Пропуски не заполняются.</small>'+[['cpu','CPU','%',100,'#429aff'],['ram','RAM','%',100,'#34c759'],['rx','RX','Мбит/с',null,'#429aff'],['tx','TX','Мбит/с',null,'#ff9500']].map(([k,l,u,m,c])=>ncMonitorChart(history,k,l,u,m,c)+`<small>Среднее: ${fmt(stats[k+'_avg'])} · Пик: ${fmt(stats[k+'_max'])} ${u}</small>`).join('')+'</div>';
  root.innerHTML+='<div class="card"><h3>История событий</h3>'+ (d.events||[]).map(e=>'<p>'+new Date(e.stamp*1000).toLocaleString()+' — '+esc(e.state)+'</p>').join('')+'</div>';
  }catch(e){root.textContent='Не удалось загрузить мониторинг';}
 }
