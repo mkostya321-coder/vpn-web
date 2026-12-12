@@ -420,3 +420,25 @@ async function deleteAdminById(id) {
         else tg.showAlert(data.error);
     });
 }
+
+let ncSubscriptionDraft=null;
+async function loadSubscriptionEditor(){
+ const root=document.getElementById('nc-sub-editor'); root.textContent='Загрузка…'; ncSubscriptionDraft=null;
+ try {const r=await fetch('/api/subscription-content',{cache:'no-store'}), d=await r.json(); if(!r.ok||!d.ok)throw Error(); ncSubscriptionDraft=d.content; renderSubscriptionEditor();}catch(e){root.textContent='Ошибка загрузки';}
+}
+function renderSubscriptionEditor(){
+ const c=ncSubscriptionDraft, root=document.getElementById('nc-sub-editor'); if(!c)return; root.replaceChildren();
+ const preview=ncContentNode('div');
+ function refresh(){preview.replaceChildren(ncContentNode('small',c.slogan),ncContentNode('h3',c.title)); const body=ncContentNode('div'); renderSubscriptionContent(c,body); preview.append(body);}
+ function field(parent,obj,key,label,max,multi=false){const wrap=ncContentNode('label',label,'nc-editor-label'), el=ncContentNode(multi?'textarea':'input'); el.value=obj[key]; el.maxLength=max; el.oninput=()=>{obj[key]=el.value;refresh();}; wrap.append(el);parent.append(wrap);}
+ function button(parent,label,fn){const b=ncContentNode('button',label,'btn');b.type='button';b.onclick=fn;parent.append(b);return b;}
+ function order(parent,arr,i){const row=ncContentNode('div',null,'nc-editor-actions');button(row,'↑',()=>{if(i>0){[arr[i-1],arr[i]]=[arr[i],arr[i-1]];renderSubscriptionEditor();}}).disabled=i===0;button(row,'↓',()=>{if(i<arr.length-1){[arr[i+1],arr[i]]=[arr[i],arr[i+1]];renderSubscriptionEditor();}}).disabled=i===arr.length-1;button(row,'Удалить',()=>{arr.splice(i,1);renderSubscriptionEditor();});parent.append(row);}
+ field(root,c,'title','Заголовок',120);field(root,c,'slogan','Слоган',200);field(root,c,'terms','Условия',4000,true);
+ root.append(ncContentNode('h3','Серверы'));
+ const codes='AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW'.split(' ');
+ const names=typeof Intl.DisplayNames==='function'?new Intl.DisplayNames(['ru'],{type:'region'}):null;
+ c.servers.forEach((s,i)=>{const box=ncContentNode('div',null,'card');const select=ncContentNode('select');for(const code of codes){const flag=String.fromCodePoint(...[...code].map(x=>127397+x.charCodeAt(0)));const o=ncContentNode('option',flag+' '+(names?names.of(code):code));o.value=flag;select.append(o);}select.value=s.flag;select.onchange=()=>{s.flag=select.value;refresh();};box.append(ncContentNode('label','Флаг страны'),select);field(box,s,'country','Страна',100);field(box,s,'name','Название сервера',150);field(box,s,'description','Описание',1000,true);const status=ncContentNode('select');for(const [k,v] of Object.entries(ncServerStatuses)){const o=ncContentNode('option',v);o.value=k;status.append(o);}status.value=s.status;status.onchange=()=>{s.status=status.value;refresh();};box.append(status);const vis=ncContentNode('label',' Показывать пользователям','nc-editor-check');const cb=ncContentNode('input');cb.type='checkbox';cb.checked=s.visible;cb.onchange=()=>{s.visible=cb.checked;refresh();};vis.prepend(cb);box.append(vis);order(box,c.servers,i);root.append(box);});
+ button(root,'+ Добавить сервер',()=>{if(c.servers.length<50){c.servers.push({flag:'🇩🇪',country:'Германия',name:'Новый сервер',description:'',status:'soon',visible:false});renderSubscriptionEditor();}});
+ root.append(ncContentNode('h3','Преимущества'));c.benefits.forEach((b,i)=>{const box=ncContentNode('div',null,'card');field(box,b,'icon','Иконка / эмодзи',24);field(box,b,'text','Надпись',300,true);order(box,c.benefits,i);root.append(box);});button(root,'+ Добавить преимущество',()=>{if(c.benefits.length<50){c.benefits.push({icon:'✨',text:'Новое преимущество'});renderSubscriptionEditor();}});
+ root.append(ncContentNode('h3','Предпросмотр'),preview);refresh();const save=button(root,'Сохранить изменения',async()=>{save.disabled=true;try{const r=await fetch('/api/admin/subscription-content',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)}),d=await r.json();if(!r.ok||!d.ok)throw Error(typeof d.error==='string'?d.error:typeof d.detail==='string'?d.detail:'Ошибка сохранения');tg.showAlert('Изменения сохранены');}catch(e){tg.showAlert(e.message);}finally{save.disabled=false;}});save.classList.add('btn-success');
+}
