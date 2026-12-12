@@ -77,6 +77,7 @@ async def daily_charge():
 async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_reset (kind TEXT PRIMARY KEY, last_id INTEGER NOT NULL, reset_at TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_excluded (uid INTEGER PRIMARY KEY)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_expenses (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, label TEXT NOT NULL, day TEXT NOT NULL)"))
         await db.commit()
@@ -1190,16 +1191,18 @@ class AnalyticsExpense(BaseModel):
     day: str
 
 @app.get("/api/admin/analytics")
-async def analytics(period: str = "30", db: AsyncSession = Depends(get_db)):
+async def analytics(period: str = "30", full: bool = False, db: AsyncSession = Depends(get_db)):
     if period not in ("1", "7", "30", "all"):
         raise HTTPException(400, "Invalid period")
     today = datetime.now(ZoneInfo("Europe/Moscow")).date()
     start = today - timedelta(days=int(period)-1) if period != "all" else None
     users = (await db.execute(select(User))).scalars().all()
     excluded = set((await db.execute(text("SELECT uid FROM nc_analytics_excluded"))).scalars())
-    rows = (await db.execute(select(Transaction.type, Transaction.amount, Transaction.created_at))).all()
+    resets = {r[0]: {"last_id": r[1], "reset_at": r[2]} for r in (await db.execute(text("SELECT kind,last_id,reset_at FROM nc_analytics_reset"))).all()}
+    rows = (await db.execute(select(Transaction.id, Transaction.type, Transaction.amount, Transaction.created_at))).all()
     totals, series = {}, {}
-    for kind, amount, created in rows:
+    for tx_id, kind, amount, created in rows:
+        if not full and tx_id <= resets.get(kind, {}).get("last_id", 0): continue
         # Legacy naive timestamps have no recorded timezone; use stored calendar date.
         day = created.date()
         if day > today or (start and day < start): continue
@@ -1211,7 +1214,7 @@ async def analytics(period: str = "30", db: AsyncSession = Depends(get_db)):
     expenses = [dict(x) for x in expenses if x["day"] <= today.isoformat() and (not start or x["day"] >= start.isoformat())]
     active = sum(entitlement(u)[0] is not None for u in users)
     blocked = sum(bool(u.is_blocked) for u in users)
-    return {"ok":True,"balance":round(sum(u.balance for u in users if u.id not in excluded),2),"staff_balance":round(sum(u.balance for u in users if u.id in excluded),2),"total":len(users),"active":active,"blocked":blocked,"inactive":len(users)-active-blocked,"totals":totals,"series":[{"day":k,**v} for k,v in sorted(series.items())],"expenses":expenses,"users":[{"id":u.id,"username":u.username,"excluded":u.id in excluded} for u in users]}
+    return {"ok":True,"balance":round(sum(u.balance for u in users if u.id not in excluded),2),"staff_balance":round(sum(u.balance for u in users if u.id in excluded),2),"total":len(users),"active":active,"blocked":blocked,"inactive":len(users)-active-blocked,"totals":totals,"resets":resets,"full":full,"series":[{"day":k,**v} for k,v in sorted(series.items())],"expenses":expenses,"users":[{"id":u.id,"username":u.username,"excluded":u.id in excluded} for u in users]}
 
 @app.post("/api/admin/analytics/exclusion")
 async def analytics_exclusion(data: AnalyticsExclusion, request: Request, db: AsyncSession = Depends(get_db)):
@@ -1228,5 +1231,26 @@ async def analytics_expense(data: AnalyticsExpense, request: Request, db: AsyncS
     except ValueError: raise HTTPException(400,"Некорректная дата")
     if not math.isfinite(data.amount) or not 0.01 <= data.amount <= 1000000 or not 1 <= len(data.label.strip()) <= 200 or day > datetime.now(ZoneInfo("Europe/Moscow")).date(): raise HTTPException(400,"Некорректный расход")
     await db.execute(text("INSERT INTO nc_expenses(amount,label,day) VALUES (:a,:l,:d)"),{"a":round(data.amount*100),"l":data.label.strip(),"d":day.isoformat()})
+    await db.commit()
+    return {"ok":True}
+
+
+NC_RESET_KINDS = {"tariff_buy", "promo_bonus", "admin_add", "admin_set", "topup", "tariff_cancel", "daily_charge", "wheel_win"}
+
+class AnalyticsReset(BaseModel):
+    kinds: List[str]
+
+@app.post("/api/admin/analytics/reset")
+async def analytics_reset(data: AnalyticsReset, request: Request, db: AsyncSession = Depends(get_db)):
+    actor = request.state.identity["id"]
+    if not is_owner(actor): raise HTTPException(403, "Только владелец")
+    kinds = set(data.kinds)
+    if not kinds or not kinds <= NC_RESET_KINDS: raise HTTPException(400, "Некорректные показатели")
+    await db.execute(text("BEGIN IMMEDIATE"))
+    last_id = (await db.execute(select(func.max(Transaction.id)))).scalar() or 0
+    stamp = datetime.now(timezone.utc).isoformat()
+    for kind in sorted(kinds):
+        await db.execute(text("INSERT INTO nc_analytics_reset(kind,last_id,reset_at) VALUES (:k,:i,:t) ON CONFLICT(kind) DO UPDATE SET last_id=excluded.last_id,reset_at=excluded.reset_at"), {"k":kind,"i":last_id,"t":stamp})
+    await db.execute(text("INSERT INTO nc_admin_audit(actor,action,details) VALUES (:a,:p,:d)"), {"a":actor,"p":"analytics_reset_completed","d":json.dumps({"kinds":sorted(kinds),"last_id":last_id,"reset_at":stamp})})
     await db.commit()
     return {"ok":True}
