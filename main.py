@@ -78,6 +78,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_wheel_pending (user_id INTEGER PRIMARY KEY, spin_id TEXT NOT NULL, amount INTEGER NOT NULL, level INTEGER NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_subscription_content (id INTEGER PRIMARY KEY CHECK(id=1), content TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_daily_runs (day TEXT PRIMARY KEY)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_notification_state (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL)"))
         await db.commit()
@@ -857,3 +858,47 @@ async def delete_admin(admin_id: int, requester_id: int, db: AsyncSession = Depe
 async def all_users(db: AsyncSession = Depends(get_db)):
     users = (await db.execute(select(User))).scalars().all()
     return {"ok": True, "users": [{"id": u.id, "username": u.username, "nickname": u.nickname, "balance": u.balance, "is_blocked": u.is_blocked} for u in users]}
+
+
+NC_SUBSCRIPTION_DEFAULT = {'title': 'Преимущества подписки', 'slogan': 'NC VPN / CONNECT WITHOUT ANY PROBLEMS', 'servers': [{'flag': '🇩🇪', 'country': 'Германия', 'name': 'VPN-сервер NC', 'description': '', 'status': 'active', 'visible': True}], 'benefits': [{'icon': '🔒', 'text': 'Шифрование трафика'}, {'icon': '📱', 'text': 'До 10 устройств по тарифу'}, {'icon': '🌐', 'text': 'Без лимита трафика со стороны NC'}, {'icon': '⚡', 'text': 'Автоматическое продление при достаточном балансе'}, {'icon': '💬', 'text': 'Поддержка NC'}, {'icon': '🎡', 'text': 'Колесо: от 100 ₽ пополнений за 30 дней'}], 'terms': 'Доступ зависит от оплаченного тарифа. Скорость зависит от сети и нагрузки.'}
+
+class SubscriptionServer(BaseModel):
+    flag: str
+    country: str
+    name: str
+    description: str = ""
+    status: str = "active"
+    visible: bool = True
+
+class SubscriptionBenefit(BaseModel):
+    icon: str
+    text: str
+
+class SubscriptionContent(BaseModel):
+    title: str
+    slogan: str
+    servers: List[SubscriptionServer]
+    benefits: List[SubscriptionBenefit]
+    terms: str
+
+@app.get("/api/subscription-content")
+async def subscription_content(db: AsyncSession = Depends(get_db)):
+    raw = (await db.execute(text("SELECT content FROM nc_subscription_content WHERE id=1"))).scalar_one_or_none()
+    return {"ok": True, "content": json.loads(raw) if raw else NC_SUBSCRIPTION_DEFAULT}
+
+@app.post("/api/admin/subscription-content")
+async def save_subscription_content(data: SubscriptionContent, request: Request, db: AsyncSession = Depends(get_db)):
+    if not request.state.admin:
+        raise HTTPException(403, "Access denied")
+    if not data.title.strip() or len(data.title)>120 or len(data.slogan)>200 or len(data.terms)>4000 or len(data.servers)>50 or len(data.benefits)>50:
+        raise HTTPException(400, "Некорректные размеры полей")
+    for s in data.servers:
+        if not re.fullmatch(r"[\U0001F1E6-\U0001F1FF]{2}", s.flag) or not s.country.strip() or len(s.country)>100 or len(s.name)>150 or len(s.description)>1000 or s.status not in ("active","maintenance","soon","offline"):
+            raise HTTPException(400, "Некорректная карточка сервера")
+    for b in data.benefits:
+        if len(b.icon)>24 or not b.text.strip() or len(b.text)>300:
+            raise HTTPException(400, "Некорректное преимущество")
+    raw = json.dumps(data.model_dump() if hasattr(data, "model_dump") else data.dict(), ensure_ascii=False)
+    await db.execute(text("INSERT INTO nc_subscription_content(id,content) VALUES (1,:content) ON CONFLICT(id) DO UPDATE SET content=excluded.content"), {"content":raw})
+    await db.commit()
+    return {"ok": True}
