@@ -11,7 +11,11 @@ window.fetch = function(input, options = {}) {
         if (ncAdminSession) headers.set('X-NC-Admin-Session', ncAdminSession);
         options = {...options, headers};
     }
-    return ncOriginalFetch(input, options);
+    return ncOriginalFetch(input, options).then(async response => {
+        if (url.origin === location.origin && url.pathname.startsWith('/api/') && !response.ok && (options.method || 'GET') !== 'GET' && !url.pathname.endsWith('/login')) {
+            const d=await response.clone().json().catch(()=>({})); tg.showAlert(d.error || 'Операция отклонена'); throw new Error('API rejected');
+        } return response;
+    });
 };
 
 const savedNickname = localStorage.getItem('nc_vpn_nickname');
@@ -170,10 +174,11 @@ function toggleMenu() {
 }
 
 function switchTab(tab) {
-    const adminTabs = ['admin-users', 'admin-tariffs', 'admin-wheel', 'admin-promos', 'admin-list', 'admin-subscription'];
+    const adminTabs = ['admin-users', 'admin-tariffs', 'admin-wheel', 'admin-promos', 'admin-list', 'admin-subscription', 'admin-audit'];
     if (adminTabs.includes(tab) && !appState.isAdmin) return tg.showAlert('Доступ запрещен.');
-    if (tab === 'admin-list' && !appState.isOwner) return tg.showAlert('Только для владельца');
+    if (['admin-list','admin-audit'].includes(tab) && !appState.isOwner) return tg.showAlert('Только для владельца');
 
+    if (!appState.isOwner && typeof ncTabPermissions !== 'undefined' && ncTabPermissions[tab] && !(appState.permissions||[]).includes(ncTabPermissions[tab])) return tg.showAlert('Недостаточно прав');
     document.querySelectorAll('.main-content > div').forEach(el => el.style.display = 'none');
     document.querySelectorAll('.menu-item').forEach(el => el.classList.remove('active'));
     
@@ -201,6 +206,7 @@ function switchTab(tab) {
     if(tab === 'admin-wheel') renderAdminWheelList();
     if(tab === 'admin-promos') fetchAdminPromos();
     if(tab === 'admin-list') fetchAdminList();
+    if(tab === 'admin-audit') loadAdminAudit();
     if(tab === 'admin-subscription') loadSubscriptionEditor();
     if(tab === 'tariffs') renderUserTariffsList();
     if(tab === 'wheel') updateCooldownUI();
