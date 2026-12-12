@@ -170,7 +170,7 @@ function toggleMenu() {
 }
 
 function switchTab(tab) {
-    const adminTabs = ['admin-users', 'admin-tariffs', 'admin-wheel', 'admin-promos', 'admin-list'];
+    const adminTabs = ['admin-users', 'admin-tariffs', 'admin-wheel', 'admin-promos', 'admin-list', 'admin-subscription'];
     if (adminTabs.includes(tab) && !appState.isAdmin) return tg.showAlert('Доступ запрещен.');
     if (tab === 'admin-list' && !appState.isOwner) return tg.showAlert('Только для владельца');
 
@@ -184,7 +184,7 @@ function switchTab(tab) {
                      support: 'Поддержка', promo: 'Промокод', 'admin-login': 'Вход',
                      'admin-users': 'Пользователи', 'admin-tariffs': 'Тарифы',
                      'admin-wheel': 'Колесо', 'admin-promos': 'Промокоды',
-                     'admin-list': 'Админы', connect: 'Подключение' };
+                     'admin-list': 'Админы', 'admin-subscription': 'Подписка', connect: 'Подключение' };
     document.getElementById('header-title').textContent = titles[tab] || '';
 
     if (tab === 'connect' || tab.includes('admin-')) {
@@ -201,6 +201,7 @@ function switchTab(tab) {
     if(tab === 'admin-wheel') renderAdminWheelList();
     if(tab === 'admin-promos') fetchAdminPromos();
     if(tab === 'admin-list') fetchAdminList();
+    if(tab === 'admin-subscription') loadSubscriptionEditor();
     if(tab === 'tariffs') renderUserTariffsList();
     if(tab === 'wheel') updateCooldownUI();
     if(tab === 'profile') loadTransactions();
