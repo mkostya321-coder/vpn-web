@@ -4,3 +4,4 @@ aiohttp
 sqlalchemy[asyncio]
 aiosqlite
 apscheduler
+cryptography>=44,<47
