@@ -428,15 +428,16 @@ async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db), identity
     await db.execute(text("BEGIN IMMEDIATE"))
     if data.tg_id != identity["id"]:
         raise HTTPException(403, "Telegram ID mismatch")
-    data.username = "@" + identity.get("username", "no_username")
+    data.username = "@" + (identity.get("username") or "no_username")
     u = await db.get(User, data.tg_id)
     if not u:
         u = User(id=data.tg_id, username=data.username, nickname=data.nickname, selected_devices=1, daily_price=VPN_PRICES[1])
         db.add(u)
     else:
         u.username = data.username; u.nickname = data.nickname
+    await db.execute(update(Admin).where(Admin.id.in_(text("SELECT admin_id FROM nc_admin_acl WHERE tg_id=:uid"))).values(tg_username=data.username.lstrip("@").lower()), {"uid": data.tg_id})
     await db.commit()
-    return {"ok": True}
+    return {"ok": True, "username": data.username}
 
 @app.get("/api/user/{tg_id}")
 async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
