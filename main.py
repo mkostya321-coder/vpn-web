@@ -77,6 +77,9 @@ async def daily_charge():
 async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor (id INTEGER PRIMARY KEY CHECK(id=1), stamp INTEGER NOT NULL, payload TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_events (id INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, state TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_alert (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_reset (kind TEXT PRIMARY KEY, last_id INTEGER NOT NULL, reset_at TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_excluded (uid INTEGER PRIMARY KEY)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_expenses (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, label TEXT NOT NULL, day TEXT NOT NULL)"))
@@ -102,6 +105,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(sync_vpn_users, 'interval', seconds=60, max_instances=1, coalesce=True)
     scheduler.add_job(nc_backup_scheduled, "cron", hour="0,6,12,18", minute=0, max_instances=1, coalesce=True)
     scheduler.add_job(nc_backup_startup, "date", run_date=datetime.now(timezone.utc)+timedelta(seconds=10))
+    scheduler.add_job(nc_monitor_check, "interval", seconds=60, max_instances=1, coalesce=True)
     scheduler.start()
     yield
     scheduler.shutdown()
@@ -337,9 +341,10 @@ def verified_telegram_user(x_telegram_init_data: str = Header(default="")):
 # Authorization for all API routes. Admin sessions are memory-only.
 admin_sessions = {}
 login_attempts = {}
-PERMS = {"users", "add", "set", "block", "grant", "tariffs", "promos", "wheel", "cooldown", "subscription", "analytics"}
+PERMS = {"users", "add", "set", "block", "grant", "tariffs", "promos", "wheel", "cooldown", "subscription", "analytics", "monitoring"}
 
 def required_permission(path, method):
+    if path == "/api/admin/monitoring": return "monitoring"
     if path.startswith("/api/admin/analytics"): return "analytics"
     if path == "/api/users/all": return "users"
     if path.startswith("/api/tariffs"): return "tariffs"
@@ -1254,3 +1259,74 @@ async def analytics_reset(data: AnalyticsReset, request: Request, db: AsyncSessi
     await db.execute(text("INSERT INTO nc_admin_audit(actor,action,details) VALUES (:a,:p,:d)"), {"a":actor,"p":"analytics_reset_completed","d":json.dumps({"kinds":sorted(kinds),"last_id":last_id,"reset_at":stamp})})
     await db.commit()
     return {"ok":True}
+
+
+# Read-only host telemetry; separate credential, no Telegram session bypass.
+class NCMonitorSample(BaseModel):
+    cpu: float | None = None
+    ram_used: int
+    ram_total: int
+    disk_used: int
+    disk_total: int
+    rx: int
+    tx: int
+    uptime: int
+    cores: int
+    services: dict[str, str]
+
+@app.post("/monitor/ingest")
+async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
+    key = os.getenv("NC_MONITOR_KEY", "")
+    if len(key) < 32 or not hmac.compare_digest(request.headers.get("X-NC-Monitor-Key", ""), key):
+        raise HTTPException(403, "Forbidden")
+    data = sample.model_dump()
+    if sample.cpu is not None and not 0 <= sample.cpu <= 100:
+        raise HTTPException(400, "Invalid CPU")
+    if not (0 <= sample.ram_used <= sample.ram_total and 0 <= sample.disk_used <= sample.disk_total and min(sample.ram_total, sample.disk_total, sample.cores) > 0 and min(sample.rx, sample.tx, sample.uptime) >= 0):
+        raise HTTPException(400, "Invalid metrics")
+    if len(sample.services) > 20 or any(len(k)>80 or v not in ("running", "stopped", "unknown") for k,v in sample.services.items()):
+        raise HTTPException(400, "Invalid services")
+    async with async_session() as db:
+        await db.execute(text("INSERT INTO nc_monitor VALUES (1,:t,:p) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"), {"t":int(time.time()),"p":json.dumps(data)})
+        await db.commit()
+    return {"ok":True}
+
+async def nc_monitor_snapshot(db):
+    row = (await db.execute(text("SELECT stamp,payload FROM nc_monitor WHERE id=1"))).first()
+    if not row: return {"state":"waiting","sample":None,"stamp":None}
+    data=json.loads(row[1]); age=max(0,int(time.time())-row[0]); issues=[]
+    if age>180: issues.append("Нет телеметрии более 3 минут")
+    else:
+        if data["cpu"] is not None and data["cpu"]>=90: issues.append("CPU ≥ 90%")
+        if data["ram_used"]/data["ram_total"]>=.9: issues.append("RAM ≥ 90%")
+        if data["disk_used"]/data["disk_total"]>=.85: issues.append("Диск ≥ 85%")
+        issues.extend(k+": stopped" for k,v in sorted(data["services"].items()) if v=="stopped")
+    return {"state":"stale" if age>180 else "warning" if issues else "online","sample":data,"stamp":row[0],"issues":issues}
+
+@app.get("/api/admin/monitoring")
+async def nc_monitor_view():
+    async with async_session() as db:
+        result=await nc_monitor_snapshot(db)
+        result["events"]=[dict(r._mapping) for r in (await db.execute(text("SELECT stamp,state FROM nc_monitor_events ORDER BY id DESC LIMIT 30"))).all()]
+    return result
+
+async def nc_monitor_check():
+    if not os.getenv("NC_MONITOR_KEY"): return
+    async with async_session() as db:
+        s=await nc_monitor_snapshot(db)
+        if s["state"]=="waiting": return
+        state="; ".join(s.get("issues",[])) or "OK"
+        old=(await db.execute(text("SELECT state FROM nc_monitor_alert WHERE id=1"))).scalar_one_or_none()
+        await db.commit()
+        if old==state: return
+        token=os.getenv("BOT_TOKEN"); owner=os.getenv("OWNER_ID")
+        if token and owner and (old is not None or state!="OK"):
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                    async with session.post(f"https://api.telegram.org/bot{token}/sendMessage",json={"chat_id":owner,"text":"NC VPN | Мониторинг: "+state}) as r:
+                        if r.status!=200: return
+            except Exception: return
+        await db.execute(text("INSERT INTO nc_monitor_alert VALUES (1,:s) ON CONFLICT(id) DO UPDATE SET state=excluded.state"),{"s":state})
+        await db.execute(text("INSERT INTO nc_monitor_events(stamp,state) VALUES (:t,:s)"),{"t":int(time.time()),"s":state})
+        await db.execute(text("DELETE FROM nc_monitor_events WHERE id NOT IN (SELECT id FROM nc_monitor_events ORDER BY id DESC LIMIT 1000)"))
+        await db.commit()
