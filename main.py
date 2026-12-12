@@ -83,6 +83,8 @@ async def lifespan(app: FastAPI):
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_notification_state (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_admin_acl (admin_id INTEGER PRIMARY KEY, tg_id INTEGER UNIQUE NOT NULL, permissions TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_admin_audit (id INTEGER PRIMARY KEY, actor INTEGER NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_backup_delivery (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, last_sent TEXT, error TEXT)"))
+        await db.execute(text("INSERT OR IGNORE INTO nc_backup_delivery(id) VALUES (1)"))
         await db.commit()
     async with async_session() as db:
         for devices, price in VPN_PRICES.items():
@@ -93,7 +95,7 @@ async def lifespan(app: FastAPI):
         await db.commit()
     scheduler.add_job(daily_charge, 'cron', hour=0, minute=0)
     scheduler.add_job(sync_vpn_users, 'interval', seconds=60, max_instances=1, coalesce=True)
-    scheduler.add_job(nc_backup_job, "cron", hour="0,6,12,18", minute=0, max_instances=1, coalesce=True)
+    scheduler.add_job(nc_backup_scheduled, "cron", hour="0,6,12,18", minute=0, max_instances=1, coalesce=True)
     scheduler.add_job(nc_backup_startup, "date", run_date=datetime.now(timezone.utc)+timedelta(seconds=10))
     scheduler.start()
     yield
@@ -1060,7 +1062,7 @@ async def nc_backup_job():
 async def nc_backup_startup():
     files = nc_backup_files()
     if not files or time.time()-files[0].stat().st_mtime >= 21600:
-        await nc_backup_job()
+        await nc_backup_scheduled()
 
 def nc_backup_owner(request):
     if not is_owner(request.state.identity['id']): raise HTTPException(403,'Только владелец')
@@ -1071,8 +1073,9 @@ async def nc_backup_status(request: Request):
     try: nc_backup_cipher(); configured=True
     except Exception: configured=False
     job=scheduler.get_jobs()
-    next_run=next((j.next_run_time.isoformat() for j in job if j.func == nc_backup_job and j.next_run_time),None)
-    return {'ok':True,'configured':configured,'error':nc_backup_error,'next_run':next_run,'files':[{'name':f.name,'size':f.stat().st_size,'created':datetime.fromtimestamp(f.stat().st_mtime,timezone.utc).isoformat()} for f in nc_backup_files()]}
+    next_run=next((j.next_run_time.isoformat() for j in job if j.func == nc_backup_scheduled and j.next_run_time),None)
+    delivery = await nc_backup_delivery_state()
+    return {'delivery':delivery,'ok':True,'configured':configured,'error':nc_backup_error,'next_run':next_run,'files':[{'name':f.name,'size':f.stat().st_size,'created':datetime.fromtimestamp(f.stat().st_mtime,timezone.utc).isoformat()} for f in nc_backup_files()]}
 
 @app.post('/api/admin/backup')
 async def nc_backup_manual(request: Request):
@@ -1097,6 +1100,9 @@ nc_backup_send_lock = asyncio.Lock()
 @app.post('/api/admin/backup/send')
 async def nc_backup_send(request: Request, name: str):
     nc_backup_owner(request)
+    return await nc_backup_send_to_owner(name)
+
+async def nc_backup_send_to_owner(name):
     if not re.fullmatch(r'nc-\d{8}T\d{12}Z\.sqlite\.fernet', name):
         raise HTTPException(400, 'Некорректное имя')
     if nc_backup_send_lock.locked():
@@ -1113,7 +1119,7 @@ async def nc_backup_send(request: Request, name: str):
         if not token:
             raise HTTPException(503, 'BOT_TOKEN не настроен')
         form = aiohttp.FormData()
-        form.add_field('chat_id', str(request.state.identity['id']))
+        form.add_field('chat_id', str(int(os.environ['OWNER_ID'])))
         form.add_field('caption', 'NC VPN — зашифрованная резервная копия. Храните ключ отдельно.')
         form.add_field('document', payload, filename=name, content_type='application/octet-stream')
         try:
@@ -1126,3 +1132,43 @@ async def nc_backup_send(request: Request, name: str):
             print('NC backup delivery failed:', type(exc).__name__, flush=True)
             raise HTTPException(502, 'Не удалось отправить файл. Откройте чат с ботом и попробуйте снова.') from None
         return {'ok': True}
+
+
+async def nc_backup_delivery_state():
+    async with async_session() as db:
+        row = (await db.execute(text("SELECT enabled,last_sent,error FROM nc_backup_delivery WHERE id=1"))).mappings().one()
+        return dict(row)
+
+class NcBackupDeliverySettings(BaseModel):
+    enabled: bool
+
+@app.post('/api/admin/backup/settings')
+async def nc_backup_settings(request: Request, data: NcBackupDeliverySettings):
+    nc_backup_owner(request)
+    async with async_session() as db:
+        await db.execute(text("UPDATE nc_backup_delivery SET enabled=:enabled WHERE id=1"), {'enabled': int(data.enabled)})
+        await db.commit()
+    return {'ok': True}
+
+async def nc_backup_scheduled():
+    name = await nc_backup_job()
+    if not name or not (await nc_backup_delivery_state())['enabled']:
+        return
+    error = None
+    try:
+        await nc_backup_send_to_owner(name)
+    except Exception as exc:
+        error = 'Не удалось отправить копию в Telegram'
+        print('NC automatic backup delivery failed:', type(exc).__name__, flush=True)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
+                async with client.post('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendMessage', json={'chat_id':int(os.environ['OWNER_ID']), 'text':'NC VPN: копия создана, но автоотправка не удалась. Проверьте раздел резервных копий.'}) as r:
+                    if r.status != 200: print('NC delivery alert failed', flush=True)
+        except Exception:
+            print('NC delivery alert failed', flush=True)
+    async with async_session() as db:
+        if error:
+            await db.execute(text("UPDATE nc_backup_delivery SET error=:error WHERE id=1"), {'error':error})
+        else:
+            await db.execute(text("UPDATE nc_backup_delivery SET error=NULL,last_sent=:sent WHERE id=1"), {'sent':datetime.now(timezone.utc).isoformat()})
+        await db.commit()
