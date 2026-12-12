@@ -441,8 +441,19 @@ function renderSubscriptionEditor(){
 
 const ncPermissions={users:'Просмотр пользователей',add:'Пополнение баланса',set:'Изменение баланса',block:'Блокировка',grant:'Выдача и снятие тарифов',tariffs:'Тарифы',promos:'Промокоды',wheel:'Колесо',cooldown:'Сброс кулдауна',subscription:'Подписка и серверы'};
 const ncTabPermissions={'admin-users':'users','admin-tariffs':'tariffs','admin-wheel':'wheel','admin-promos':'promos','admin-subscription':'subscription'};
-function applyAdminPermissions(){for(const [tab,p] of Object.entries(ncTabPermissions)){const el=document.getElementById('tab-'+tab);if(el)el.style.display=appState.isOwner||(appState.permissions||[]).includes(p)?'flex':'none';}const el=document.getElementById('tab-admin-audit');if(el)el.style.display=appState.isOwner?'flex':'none';}
+function applyAdminPermissions(){document.getElementById('tab-admin-backup').style.display=appState.isOwner?'flex':'none';for(const [tab,p] of Object.entries(ncTabPermissions)){const el=document.getElementById('tab-'+tab);if(el)el.style.display=appState.isOwner||(appState.permissions||[]).includes(p)?'flex':'none';}const el=document.getElementById('tab-admin-audit');if(el)el.style.display=appState.isOwner?'flex':'none';}
 async function loadAdminAudit(){const root=document.getElementById('nc-audit');root.textContent='Загрузка...';const r=await fetch('/api/admin/audit');const d=await r.json();root.textContent='';for(const a of d.items||[]){const el=document.createElement('div');el.className='card';el.textContent=a.created+' UTC · '+a.actor+' · '+a.action+' · '+a.details;root.append(el);}}
 async function ncBlock(){const u=window.currentManageUser;if(!u)return;const r=await fetch('/api/admin/block',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tg_id:u.id,is_blocked:!u.is_blocked})});const d=await r.json();tg.showAlert(d.ok?'Статус изменён':d.error||'Ошибка');if(d.ok){closeUserModal();fetchAdminUsers();}}
 
 function ncAdminEscape(v){const e=document.createElement("span");e.textContent=String(v??"");return e.innerHTML;}
+
+async function loadNcBackups(){
+ const status=document.getElementById('nc-backup-status'), list=document.getElementById('nc-backup-list');
+ status.textContent='Загрузка...'; list.replaceChildren();
+ try{const r=await fetch('/api/admin/backup'),d=await r.json();if(!r.ok||!d.ok)throw Error('Нет доступа');
+ status.textContent=(d.configured?'Шифрование настроено':'Добавьте NC_BACKUP_KEY')+'\nРасписание: 00:00, 06:00, 12:00, 18:00 МСК\nХранение: 30 дней\nСледующая копия: '+(d.next_run?new Date(d.next_run).toLocaleString():'—')+'\n'+(d.error?'Последняя ошибка: '+d.error:'Копий: '+d.files.length);
+ document.getElementById('nc-backup-create').disabled=!d.configured;
+ for(const f of d.files){const card=document.createElement('div');card.className='card';const label=document.createElement('p');label.textContent=new Date(f.created).toLocaleString()+' · '+Math.ceil(f.size/1024)+' КБ';const b=document.createElement('button');b.className='btn';b.textContent='Скачать зашифрованную копию';b.onclick=async()=>{try{const res=await fetch('/api/admin/backup/download?name='+encodeURIComponent(f.name));if(!res.ok)throw Error();const url=URL.createObjectURL(await res.blob());const a=document.createElement('a');a.href=url;a.download=f.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}catch(e){tg.showAlert('Не удалось скачать копию');}};card.append(label,b);list.append(card);}
+ }catch(e){status.textContent='Ошибка загрузки';}
+}
+async function ncCreateBackup(){const b=document.getElementById('nc-backup-create');b.disabled=true;try{const r=await fetch('/api/admin/backup',{method:'POST'});const d=await r.json();if(!r.ok||!d.ok)throw Error();tg.showAlert('Копия создана');}catch(e){console.error(e);}finally{await loadNcBackups();}}
