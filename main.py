@@ -77,6 +77,10 @@ async def daily_charge():
 async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_excluded (uid INTEGER PRIMARY KEY)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_expenses (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, label TEXT NOT NULL, day TEXT NOT NULL)"))
+        await db.commit()
+    async with async_session() as db:
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_wheel_pending (user_id INTEGER PRIMARY KEY, spin_id TEXT NOT NULL, amount INTEGER NOT NULL, level INTEGER NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_subscription_content (id INTEGER PRIMARY KEY CHECK(id=1), content TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_daily_runs (day TEXT PRIMARY KEY)"))
@@ -332,9 +336,10 @@ def verified_telegram_user(x_telegram_init_data: str = Header(default="")):
 # Authorization for all API routes. Admin sessions are memory-only.
 admin_sessions = {}
 login_attempts = {}
-PERMS = {"users", "add", "set", "block", "grant", "tariffs", "promos", "wheel", "cooldown", "subscription"}
+PERMS = {"users", "add", "set", "block", "grant", "tariffs", "promos", "wheel", "cooldown", "subscription", "analytics"}
 
 def required_permission(path, method):
+    if path.startswith("/api/admin/analytics"): return "analytics"
     if path == "/api/users/all": return "users"
     if path.startswith("/api/tariffs"): return "tariffs"
     if path.startswith("/api/wheel_items"): return "wheel"
@@ -1172,3 +1177,55 @@ async def nc_backup_scheduled():
         else:
             await db.execute(text("UPDATE nc_backup_delivery SET error=NULL,last_sent=:sent WHERE id=1"), {'sent':datetime.now(timezone.utc).isoformat()})
         await db.commit()
+
+
+class AnalyticsExclusion(BaseModel):
+    uid: int
+    excluded: bool
+
+class AnalyticsExpense(BaseModel):
+    amount: float
+    label: str
+    day: str
+
+@app.get("/api/admin/analytics")
+async def analytics(period: str = "30", db: AsyncSession = Depends(get_db)):
+    if period not in ("1", "7", "30", "all"):
+        raise HTTPException(400, "Invalid period")
+    today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+    start = today - timedelta(days=int(period)-1) if period != "all" else None
+    users = (await db.execute(select(User))).scalars().all()
+    excluded = set((await db.execute(text("SELECT uid FROM nc_analytics_excluded"))).scalars())
+    rows = (await db.execute(select(Transaction.type, Transaction.amount, Transaction.created_at))).all()
+    totals, series = {}, {}
+    for kind, amount, created in rows:
+        # Legacy naive timestamps have no recorded timezone; use stored calendar date.
+        day = created.date()
+        if day > today or (start and day < start): continue
+        totals[kind] = totals.get(kind, 0) + amount
+        point = series.setdefault(day.isoformat(), {"payments":0,"charges":0})
+        if kind == "payment_confirmed" and amount > 0: point["payments"] += amount
+        if kind == "daily_charge": point["charges"] -= amount
+    expenses = (await db.execute(text("SELECT id, amount, label, day FROM nc_expenses ORDER BY day DESC,id DESC"))).mappings().all()
+    expenses = [dict(x) for x in expenses if x["day"] <= today.isoformat() and (not start or x["day"] >= start.isoformat())]
+    active = sum(entitlement(u)[0] is not None for u in users)
+    blocked = sum(bool(u.is_blocked) for u in users)
+    return {"ok":True,"balance":round(sum(u.balance for u in users if u.id not in excluded),2),"staff_balance":round(sum(u.balance for u in users if u.id in excluded),2),"total":len(users),"active":active,"blocked":blocked,"inactive":len(users)-active-blocked,"totals":totals,"series":[{"day":k,**v} for k,v in sorted(series.items())],"expenses":expenses,"users":[{"id":u.id,"username":u.username,"excluded":u.id in excluded} for u in users]}
+
+@app.post("/api/admin/analytics/exclusion")
+async def analytics_exclusion(data: AnalyticsExclusion, request: Request, db: AsyncSession = Depends(get_db)):
+    if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
+    if not await db.get(User,data.uid): raise HTTPException(404,"Пользователь не найден")
+    await db.execute(text("INSERT OR IGNORE INTO nc_analytics_excluded(uid) VALUES (:uid)" if data.excluded else "DELETE FROM nc_analytics_excluded WHERE uid=:uid"),{"uid":data.uid})
+    await db.commit()
+    return {"ok":True}
+
+@app.post("/api/admin/analytics/expense")
+async def analytics_expense(data: AnalyticsExpense, request: Request, db: AsyncSession = Depends(get_db)):
+    if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
+    try: day = datetime.strptime(data.day,"%Y-%m-%d").date()
+    except ValueError: raise HTTPException(400,"Некорректная дата")
+    if not math.isfinite(data.amount) or not 0.01 <= data.amount <= 1000000 or not 1 <= len(data.label.strip()) <= 200 or day > datetime.now(ZoneInfo("Europe/Moscow")).date(): raise HTTPException(400,"Некорректный расход")
+    await db.execute(text("INSERT INTO nc_expenses(amount,label,day) VALUES (:a,:l,:d)"),{"a":round(data.amount*100),"l":data.label.strip(),"d":day.isoformat()})
+    await db.commit()
+    return {"ok":True}
