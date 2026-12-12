@@ -174,9 +174,9 @@ function toggleMenu() {
 }
 
 function switchTab(tab) {
-    const adminTabs = ['admin-users', 'admin-tariffs', 'admin-wheel', 'admin-promos', 'admin-list', 'admin-subscription', 'admin-audit'];
+    const adminTabs = ['admin-users', 'admin-tariffs', 'admin-wheel', 'admin-promos', 'admin-list', 'admin-subscription', 'admin-audit', 'admin-backup'];
     if (adminTabs.includes(tab) && !appState.isAdmin) return tg.showAlert('Доступ запрещен.');
-    if (['admin-list','admin-audit'].includes(tab) && !appState.isOwner) return tg.showAlert('Только для владельца');
+    if (['admin-list','admin-audit','admin-backup'].includes(tab) && !appState.isOwner) return tg.showAlert('Только для владельца');
 
     if (!appState.isOwner && typeof ncTabPermissions !== 'undefined' && ncTabPermissions[tab] && !(appState.permissions||[]).includes(ncTabPermissions[tab])) return tg.showAlert('Недостаточно прав');
     document.querySelectorAll('.main-content > div').forEach(el => el.style.display = 'none');
@@ -189,7 +189,7 @@ function switchTab(tab) {
                      support: 'Поддержка', promo: 'Промокод', 'admin-login': 'Вход',
                      'admin-users': 'Пользователи', 'admin-tariffs': 'Тарифы',
                      'admin-wheel': 'Колесо', 'admin-promos': 'Промокоды',
-                     'admin-list': 'Админы', 'admin-subscription': 'Подписка', connect: 'Подключение' };
+                     'admin-backup': 'Резервные копии', 'admin-list': 'Админы', 'admin-subscription': 'Подписка', connect: 'Подключение' };
     document.getElementById('header-title').textContent = titles[tab] || '';
 
     if (tab === 'connect' || tab.includes('admin-')) {
@@ -206,6 +206,7 @@ function switchTab(tab) {
     if(tab === 'admin-wheel') renderAdminWheelList();
     if(tab === 'admin-promos') fetchAdminPromos();
     if(tab === 'admin-list') fetchAdminList();
+    if(tab === 'admin-backup') loadNcBackups();
     if(tab === 'admin-audit') loadAdminAudit();
     if(tab === 'admin-subscription') loadSubscriptionEditor();
     if(tab === 'tariffs') renderUserTariffsList();
