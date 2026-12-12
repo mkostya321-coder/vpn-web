@@ -439,8 +439,8 @@ function renderSubscriptionEditor(){
  root.append(ncContentNode('h3','Предпросмотр'),preview);refresh();const save=button(root,'Сохранить изменения',async()=>{save.disabled=true;try{const r=await fetch('/api/admin/subscription-content',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)}),d=await r.json();if(!r.ok||!d.ok)throw Error(typeof d.error==='string'?d.error:typeof d.detail==='string'?d.detail:'Ошибка сохранения');tg.showAlert('Изменения сохранены');}catch(e){tg.showAlert(e.message);}finally{save.disabled=false;}});save.classList.add('btn-success');
 }
 
-const ncPermissions={users:'Просмотр пользователей',add:'Пополнение баланса',set:'Изменение баланса',block:'Блокировка',grant:'Выдача и снятие тарифов',tariffs:'Тарифы',promos:'Промокоды',wheel:'Колесо',cooldown:'Сброс кулдауна',subscription:'Подписка и серверы',analytics:'Финансовая статистика'};
-const ncTabPermissions={'admin-users':'users','admin-tariffs':'tariffs','admin-wheel':'wheel','admin-promos':'promos','admin-subscription':'subscription','admin-analytics':'analytics'};
+const ncPermissions={users:'Просмотр пользователей',add:'Пополнение баланса',set:'Изменение баланса',block:'Блокировка',grant:'Выдача и снятие тарифов',tariffs:'Тарифы',promos:'Промокоды',wheel:'Колесо',cooldown:'Сброс кулдауна',subscription:'Подписка и серверы',analytics:'Финансовая статистика',monitoring:'Мониторинг'};
+const ncTabPermissions={'admin-users':'users','admin-tariffs':'tariffs','admin-wheel':'wheel','admin-promos':'promos','admin-subscription':'subscription','admin-analytics':'analytics','admin-monitoring':'monitoring'};
 function applyAdminPermissions(){document.getElementById('tab-admin-backup').style.display=appState.isOwner?'flex':'none';for(const [tab,p] of Object.entries(ncTabPermissions)){const el=document.getElementById('tab-'+tab);if(el)el.style.display=appState.isOwner||(appState.permissions||[]).includes(p)?'flex':'none';}const el=document.getElementById('tab-admin-audit');if(el)el.style.display=appState.isOwner?'flex':'none';}
 async function loadAdminAudit(){const root=document.getElementById('nc-audit');root.textContent='Загрузка...';const r=await fetch('/api/admin/audit');const d=await r.json();root.textContent='';for(const a of d.items||[]){const el=document.createElement('div');el.className='card';el.textContent=a.created+' UTC · '+a.actor+' · '+a.action+' · '+a.details;root.append(el);}}
 async function ncBlock(){const u=window.currentManageUser;if(!u)return;const r=await fetch('/api/admin/block',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tg_id:u.id,is_blocked:!u.is_blocked})});const d=await r.json();tg.showAlert(d.ok?'Статус изменён':d.error||'Ошибка');if(d.ok){closeUserModal();fetchAdminUsers();}}
@@ -506,3 +506,15 @@ async function ncResetAnalytics(){
   }catch(e){tg.showAlert(e.message||'Ошибка сети');}finally{b.disabled=false;}
  });
 }
+
+async function loadNcMonitoring(){
+ const root=document.getElementById('nc-monitor-results');
+ try{const r=await fetch('/api/admin/monitoring');if(!r.ok)throw Error();const d=await r.json();
+ const s=d.sample; const esc=ncAdminEscape; const gib=n=>(n/1073741824).toFixed(2)+' ГиБ';
+ root.innerHTML='<div class="card"><h3>'+({waiting:'Ожидание агента',stale:'Нет свежих данных',warning:'Внимание',online:'Телеметрия поступает'}[d.state]||'Неизвестно')+'</h3>'+ (d.stamp?'<p>Обновлено: '+new Date(d.stamp*1000).toLocaleString()+'</p>':'')+'</div>';
+ if(s){const metric=(name,pct,detail)=>`<div style="margin:14px 0">${name}: ${detail}<div style="background:var(--border);height:7px;border-radius:8px;margin-top:6px"><div style="background:var(--accent);height:7px;border-radius:8px;width:${Math.max(0,Math.min(100,pct))}%"></div></div></div>`;
+ root.innerHTML+='<div class="card">'+metric('CPU · '+s.cores+' vCPU',s.cpu||0,s.cpu===null?'Нет данных':s.cpu.toFixed(1)+'%')+metric('RAM',100*s.ram_used/s.ram_total,gib(s.ram_used)+' / '+gib(s.ram_total))+metric('Диск',100*s.disk_used/s.disk_total,gib(s.disk_used)+' / '+gib(s.disk_total))+'<p>RX: '+gib(s.rx)+' · TX: '+gib(s.tx)+'</p><small>Счётчики интерфейсов с запуска, не только VPN.</small><p>Uptime: '+Math.floor(s.uptime/3600)+' ч.</p><p>Пользователи онлайн: нет данных</p></div><div class="card"><h3>Контейнеры</h3>'+Object.entries(s.services).map(([k,v])=>'<p>'+esc(k)+': '+esc(v)+'</p>').join('')+'<small>Статус процесса не гарантирует доступность VPN.</small></div>';}
+ root.innerHTML+='<div class="card"><h3>История событий</h3>'+ (d.events||[]).map(e=>'<p>'+new Date(e.stamp*1000).toLocaleString()+' — '+esc(e.state)+'</p>').join('')+'</div>';
+ }catch(e){root.textContent='Не удалось загрузить мониторинг';}
+}
+setInterval(()=>{const v=document.getElementById('view-admin-monitoring');if(appState.isAdmin&&v&&v.style.display==='block')loadNcMonitoring();},30000);
