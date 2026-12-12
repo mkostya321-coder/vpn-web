@@ -57,6 +57,11 @@ async def send_tg_log(chat_env, text, topic_env=None):
 
 async def daily_charge():
     async with async_session() as session:
+        await session.execute(text("BEGIN IMMEDIATE"))
+        day = datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
+        inserted = await session.execute(text("INSERT OR IGNORE INTO nc_daily_runs(day) VALUES (:day)"), {"day": day})
+        if inserted.rowcount == 0:
+            return
         res = await session.execute(select(User).where(User.balance > 0, User.is_blocked == False))
         for u in res.scalars().all():
             if u.active_fixed_expires and u.active_fixed_expires.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc): 
@@ -73,6 +78,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     async with async_session() as db:
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_wheel_pending (user_id INTEGER PRIMARY KEY, spin_id TEXT NOT NULL, amount INTEGER NOT NULL, level INTEGER NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_daily_runs (day TEXT PRIMARY KEY)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_notification_state (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL)"))
         await db.commit()
     async with async_session() as db:
@@ -368,6 +374,7 @@ async def protect_api(request: Request, call_next):
 
 @app.post("/api/user/sync")
 async def sync_user(data: UserSync, db: AsyncSession = Depends(get_db), identity: dict = Depends(verified_telegram_user)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     if data.tg_id != identity["id"]:
         raise HTTPException(403, "Telegram ID mismatch")
     data.username = "@" + identity.get("username", "no_username")
@@ -409,13 +416,14 @@ async def get_user(tg_id: int, db: AsyncSession = Depends(get_db)):
 
 @app.get("/api/user/{tg_id}/transactions")
 async def get_transactions(tg_id: int, db: AsyncSession = Depends(get_db)):
-    res = await db.execute(select(Transaction).where(Transaction.user_id == tg_id).order_by(Transaction.created_at.desc()).limit(100))
+    res = await db.execute(select(Transaction).where(Transaction.user_id == tg_id, Transaction.type != "daily_charge").order_by(Transaction.created_at.desc()).limit(100))
     return {"ok": True, "transactions": [
         {"amount": t.amount, "type": t.type, "created_at": t.created_at.isoformat()} for t in res.scalars().all()
     ]}
 
 @app.post("/api/user/balance")
 async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     secret_password = os.getenv("TOPUP_PASSWORD")
     if not secret_password or not hmac.compare_digest(data.password.strip(), secret_password):
         return {"ok": False, "error": "Неверный пароль!"}
@@ -429,6 +437,7 @@ async def update_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)
 
 @app.post("/api/admin/add_balance")
 async def admin_add_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
     if u:
         u.balance += data.amount
@@ -437,19 +446,26 @@ async def admin_add_balance(data: BalanceUpdate, db: AsyncSession = Depends(get_
 
 @app.post("/api/admin/set_balance")
 async def admin_set_balance(data: AdminUserUpdate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
     if u:
         diff = data.new_balance - u.balance
         u.balance = data.new_balance
+        u.is_blocked = data.is_blocked
         await add_transaction(db, u.id, diff, "admin_set")
         await db.commit()
     return {"ok": True, "balance": u.balance if u else 0}
 
 @app.post("/api/tariff/buy")
 async def buy_tariff(data: FixedTariffBuy, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id); t = await db.get(Tariff, data.tariff_id)
     if not u or not t: return {"ok": False, "error": "Ошибка"}
     if u.is_blocked: return {"ok": False, "error": "Заблокированы"}
+    if u.active_fixed_expires and utc(u.active_fixed_expires) > datetime.now(timezone.utc):
+        return {"ok": False, "error": "Сначала отмените действующий тариф"}
+    if t.price < 0 or t.days <= 0 or t.devices not in VPN_PRICES:
+        return {"ok": False, "error": "Некорректный тариф"}
     if t.limit_count > 0 and t.sold_count >= t.limit_count: return {"ok": False, "error": "Распродан"}
     now = datetime.now(timezone.utc)
     ap = await db.execute(select(UserPromo).where(UserPromo.user_id == u.id, UserPromo.expires_at > now))
@@ -459,9 +475,11 @@ async def buy_tariff(data: FixedTariffBuy, db: AsyncSession = Depends(get_db)):
         pc = await db.execute(select(PromoCode).where(PromoCode.code == active.promo_code))
         p = pc.scalars().first()
         if p and p.discount_percent > 0:
-            price = round(t.price * (1 - p.discount_percent / 100), 1)
+            price = round(t.price * (1 - min(100, max(0, p.discount_percent)) / 100), 2)
     if u.balance < price: return {"ok": False, "error": "Недостаточно средств"}
-    u.balance -= price
+    u.balance = round(u.balance - price, 2)
+    u.fixed_paid = price
+    u.fixed_days = t.days
     u.active_fixed_expires = datetime.now(timezone.utc) + timedelta(days=t.days)
     u.active_fixed_desc = t.desc
     u.active_fixed_devices = t.devices
@@ -469,26 +487,42 @@ async def buy_tariff(data: FixedTariffBuy, db: AsyncSession = Depends(get_db)):
     await add_transaction(db, u.id, -price, "tariff_buy")
     return {"ok": True, "balance": u.balance}
 
+def calculate_refund(paid, days, seconds_left):
+    from decimal import Decimal, ROUND_DOWN
+    paid = max(Decimal(0), Decimal(str(paid)))
+    fraction = min(Decimal(1), max(Decimal(0), Decimal(str(seconds_left)) / (Decimal(days) * 86400)))
+    return float((paid * fraction).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+
 @app.post("/api/tariff/cancel")
 async def cancel_tariff(data: TariffCancel, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
     if not u or not u.active_fixed_expires: return {"ok": False, "error": "Нет тарифа"}
-    res = await db.execute(select(Tariff).where(Tariff.desc == u.active_fixed_desc))
-    t = res.scalars().first()
-    if not t: return {"ok": False, "error": "Не найден"}
+    if u.is_blocked:
+        return {"ok": False, "error": "Аккаунт заблокирован"}
     now = datetime.now(timezone.utc)
-    exp = u.active_fixed_expires.replace(tzinfo=timezone.utc) if u.active_fixed_expires.tzinfo is None else u.active_fixed_expires
-    left = max(0, (exp - now).total_seconds() / 86400)
-    refund = round((t.price / t.days) * left, 1)
-    u.balance += refund
+    exp = utc(u.active_fixed_expires)
+    if exp > now and (u.fixed_paid is None or not u.fixed_days):
+        return {"ok": False, "error": "Для возврата по старому тарифу обратитесь в поддержку"}
+    left = max(0, (exp - now).total_seconds())
+    refund = calculate_refund(u.fixed_paid or 0, u.fixed_days or 1, left)
+    u.balance = round(u.balance + refund, 2)
     u.active_fixed_expires = None; u.active_fixed_desc = None; u.active_fixed_devices = None
+    u.fixed_paid = None; u.fixed_days = None
     await add_transaction(db, u.id, refund, "tariff_cancel")
     return {"ok": True, "refund": refund, "balance": u.balance}
 
 @app.post("/api/admin/grant_tariff")
 async def admin_grant_tariff(data: AdminGrantTariff, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id); t = await db.get(Tariff, data.tariff_id)
     if u and t:
+        if t.days <= 0 or t.devices not in VPN_PRICES:
+            return {"ok": False, "error": "Некорректный тариф"}
+        if u.active_fixed_expires and utc(u.active_fixed_expires) > datetime.now(timezone.utc):
+            return {"ok": False, "error": "У пользователя уже есть активный тариф"}
+        u.fixed_paid = 0
+        u.fixed_days = t.days
         u.active_fixed_expires = datetime.now(timezone.utc) + timedelta(days=t.days)
         u.active_fixed_desc = t.desc; u.active_fixed_devices = t.devices
         await db.commit()
@@ -496,20 +530,24 @@ async def admin_grant_tariff(data: AdminGrantTariff, db: AsyncSession = Depends(
 
 @app.post("/api/admin/cancel_tariff")
 async def admin_cancel_tariff(data: AdminResetCooldown, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
     if u:
         u.active_fixed_expires = None; u.active_fixed_desc = None; u.active_fixed_devices = None
+        u.fixed_paid = None; u.fixed_days = None
         await db.commit()
     return {"ok": True}
 
 @app.post("/api/admin/reset_cooldown")
 async def admin_reset_cooldown(data: AdminResetCooldown, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.tg_id)
     if u: u.last_spin = None; await db.commit()
     return {"ok": True}
 
 @app.post("/api/admin/reset_all_cooldowns")
 async def reset_all_cooldowns(db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     await db.execute(update(User).values(last_spin=None))
     await db.commit()
     return {"ok": True}
@@ -521,12 +559,16 @@ async def get_tariffs(db: AsyncSession = Depends(get_db)):
 
 @app.post("/api/tariffs")
 async def add_tariff(data: TariffCreate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
+    if data.price < 0 or data.days <= 0 or data.devices not in VPN_PRICES or data.limit_count < 0:
+        return {"ok": False, "error": "Некорректный тариф"}
     db.add(Tariff(price=data.price, desc=data.desc, days=data.days, devices=data.devices, limit_count=data.limit_count))
     await db.commit()
     return {"ok": True}
 
 @app.delete("/api/tariffs/{id}")
 async def delete_tariff(id: int, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     await db.execute(delete(Tariff).where(Tariff.id == id))
     await db.commit()
     return {"ok": True}
@@ -535,13 +577,21 @@ async def wheel_pending(db, uid):
     row = (await db.execute(text("SELECT spin_id, amount, level FROM nc_wheel_pending WHERE user_id=:uid"), {"uid": uid})).mappings().first()
     return dict(row) if row else None
 
+async def wheel_paid_total(db, uid):
+    # Only verified payment integration may create payment_confirmed entries.
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)
+    total = await db.scalar(select(func.sum(Transaction.amount)).where(
+        Transaction.user_id == uid, Transaction.type == "payment_confirmed",
+        Transaction.amount > 0, Transaction.created_at >= cutoff))
+    return round(float(total or 0), 2)
+
 @app.get("/api/wheel/status")
 async def wheel_status(request: Request, db: AsyncSession = Depends(get_db)):
     uid = request.state.identity["id"]
     u = await db.get(User, uid)
     if not u or u.is_blocked:
         return {"ok": False, "error": "Аккаунт недоступен"}
-    return {"ok": True, "pending": await wheel_pending(db, uid), "last_spin": utc(u.last_spin).isoformat() if u.last_spin else None, "balance": u.balance}
+    return {"ok": True, "paid_30d": await wheel_paid_total(db, uid), "pending": await wheel_pending(db, uid), "last_spin": utc(u.last_spin).isoformat() if u.last_spin else None, "balance": u.balance}
 
 @app.post("/api/wheel/spin")
 async def record_spin(data: SpinResult, db: AsyncSession = Depends(get_db)):
@@ -549,6 +599,8 @@ async def record_spin(data: SpinResult, db: AsyncSession = Depends(get_db)):
     u = await db.get(User, data.tg_id)
     if not u or u.is_blocked:
         return {"ok": False, "error": "Аккаунт недоступен"}
+    if await wheel_paid_total(db, u.id) < 100:
+        return {"ok": False, "error": "Для вращения пополните баланс на 100 ₽ за последние 30 дней"}
     if await wheel_pending(db, u.id):
         return {"ok": False, "error": "Сначала заберите предыдущий выигрыш"}
     now = datetime.now(timezone.utc)
@@ -597,7 +649,7 @@ async def settle_wheel(data: GambleRequest, request: Request, db: AsyncSession =
             await db.execute(text("UPDATE nc_wheel_pending SET amount=:amount, level=:level WHERE user_id=:uid"), {**pending, "uid": u.id})
         else:
             await db.execute(text("DELETE FROM nc_wheel_pending WHERE user_id=:uid"), {"uid": u.id})
-            db.add(Transaction(user_id=u.id, amount=0, type="wheel_lose"))
+            db.add(Transaction(user_id=u.id, amount=0, type=f"wheel_upgrade_lose_{2 ** (pending['level'] + 1)}"))
         await db.commit()
         return {"ok": True, "won": won, "pending": pending if won else None}
     await db.execute(text("DELETE FROM nc_wheel_pending WHERE user_id=:uid"), {"uid": u.id})
@@ -634,6 +686,7 @@ async def update_wheel_order(data: WheelOrderUpdate, db: AsyncSession = Depends(
 @app.post("/api/create-vpn")
 async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db)):
     async with vpn_lock:
+        await db.execute(text("BEGIN IMMEDIATE"))
         user = await db.get(User, req.telegram_id)
         if not user or user.is_blocked:
             return {"ok": False, "error": "Аккаунт недоступен"}
@@ -646,6 +699,7 @@ async def create_vpn(req: CreateUserRequest, db: AsyncSession = Depends(get_db))
             user.selected_devices = req.devices
             user.daily_price = VPN_PRICES[req.devices]
             await db.commit()
+        await db.commit()
         try:
             link = await reconcile_vpn(user, create=True)
             return {"ok": bool(link), "subscription_url": link}
@@ -669,8 +723,9 @@ async def send_support(req: SupportRequest):
 
 @app.post("/api/promo/activate")
 async def activate_promo(data: PromoActivate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     u = await db.get(User, data.user_id)
-    if not u: return {"ok": False, "error": "Пользователь не найден"}
+    if not u or u.is_blocked: return {"ok": False, "error": "Аккаунт недоступен"}
     code_upper = data.code.strip().upper()
     last = await db.execute(select(func.max(UserPromo.used_at)).where(UserPromo.user_id == u.id))
     last_used = last.scalar()
@@ -686,8 +741,11 @@ async def activate_promo(data: PromoActivate, db: AsyncSession = Depends(get_db)
     expires = None
     if p.valid_days > 0: expires = datetime.now(timezone.utc) + timedelta(days=p.valid_days)
     db.add(UserPromo(user_id=u.id, promo_code=code_upper, expires_at=expires))
-    if p.balance_bonus > 0: u.balance += p.balance_bonus; await add_transaction(db, u.id, p.balance_bonus, "promo_bonus")
-    if p.discount_percent > 0: await add_transaction(db, u.id, 0, f"promo_discount_{p.discount_percent}")
+    if p.balance_bonus > 0:
+        u.balance = round(u.balance + p.balance_bonus, 2)
+        db.add(Transaction(user_id=u.id, amount=p.balance_bonus, type="promo_bonus"))
+    if p.discount_percent > 0:
+        db.add(Transaction(user_id=u.id, amount=0, type=f"promo_discount_{p.discount_percent}"))
     p.used_count += 1
     await db.commit()
     return {"ok": True, "message": "Промокод активирован!"}
@@ -699,6 +757,9 @@ async def get_promos(db: AsyncSession = Depends(get_db)):
 
 @app.post("/api/admin/promos")
 async def create_promo(data: PromoCreate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
+    if not 0 <= data.discount_percent <= 100 or not 0 <= data.balance_bonus <= 1000000 or data.usage_limit < 0 or data.valid_days < 0:
+        return {"ok": False, "error": "Некорректный промокод"}
     code_up = data.code.strip().upper()
     check = await db.execute(select(PromoCode).where(PromoCode.code == code_up))
     if check.scalars().first(): return {"ok": False, "error": "Код уже существует"}
@@ -708,6 +769,7 @@ async def create_promo(data: PromoCreate, db: AsyncSession = Depends(get_db)):
 
 @app.delete("/api/admin/promos/{id}")
 async def delete_promo(id: int, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
     await db.execute(delete(PromoCode).where(PromoCode.id == id))
     await db.commit()
     return {"ok": True}
@@ -719,7 +781,8 @@ async def get_user_promos(tg_id: int, db: AsyncSession = Depends(get_db)):
 
 @app.delete("/api/admin/user_promos/{id}")
 async def remove_user_promo(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(UserPromo).where(UserPromo.id == id))
+    await db.execute(text("BEGIN IMMEDIATE"))
+    await db.execute(update(UserPromo).where(UserPromo.id == id).values(expires_at=datetime.now(timezone.utc)))
     await db.commit()
     return {"ok": True}
 
