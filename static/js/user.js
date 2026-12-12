@@ -54,7 +54,7 @@ function confirmTopup() {
     if (appState.user.is_blocked) return tg.showAlert('Ваш аккаунт заблокирован!');
     const input = document.getElementById('topup-amount-input');
     if (!input.validity.valid || !Number.isFinite(input.valueAsNumber)) return tg.showAlert('Введите сумму от 10 до 100 000 ₽');
-    tg.showAlert('Онлайн-оплата скоро будет доступна. Средства не списаны.');
+    tg.showAlert('Оплата недоступна. Средства не списаны.');
 }
 
 // ===== ПОДКЛЮЧЕНИЕ VPN =====
