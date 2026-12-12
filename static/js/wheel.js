@@ -31,6 +31,12 @@ function updateCooldownUI() {
     // Если колесо прямо сейчас крутится (идет анимация), не трогаем текст кнопки
     if (appState.isSpinning) return; 
 
+    if (wheelPaid === null || wheelPaid < 100) {
+        if (existingOverlay) existingOverlay.remove();
+        document.getElementById('spin-btn').disabled = true;
+        document.getElementById('spin-btn').textContent = wheelPaid === null ? 'Проверка доступа...' : 'Пополните баланс от 100 ₽';
+        return;
+    }
     if (appState.user.lastSpin > 0 && timeLeft > 0) {
         if (!existingOverlay) {
             const overlay = document.createElement('div');
@@ -58,6 +64,7 @@ setInterval(updateCooldownUI, 1000);
 let currentRotation = 0;
 
 let pendingWheel = null;
+let wheelPaid = null;
 let wheelBusy = false;
 async function wheelApi(path, body) {
     const response = await fetch('/api/wheel/' + path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({tg_id:appState.user.tg_id,...body})} : {});
@@ -78,12 +85,16 @@ async function restoreWheel() {
     try {
         const d = await wheelApi('status');
         if (wheelBusy || appState.isSpinning) return;
+        wheelPaid = d.paid_30d;
+        const info = document.getElementById('wheel-payment-info');
+        if(info) info.textContent = `Пополнения за 30 дней: ${wheelPaid.toFixed(2)} / 100 ₽`;
         appState.user.lastSpin = d.last_spin ? Date.parse(d.last_spin) : 0;
         if (d.pending && !pendingWheel) showPending(d.pending);
         updateCooldownUI();
     } catch(e) { console.warn(e); }
 }
 setTimeout(restoreWheel, 2500);
+setInterval(restoreWheel, 15000);
 async function spinWheel() {
     if (!appState.wheelEnabled || appState.isSpinning || wheelBusy) return;
     wheelBusy = true; appState.isSpinning = true;
@@ -101,7 +112,7 @@ async function spinWheel() {
         await new Promise(r=>setTimeout(r,7000));
         if (d.pending) showPending(d.pending);
         else if (prize.prize_type === 'other') { tg.showAlert('Вы выиграли: ' + prize.label + '. Ожидайте выдачу.'); recordWheelToHistory(prize.label); }
-        else { tg.showAlert('В следующий раз повезёт!'); recordWheelToHistory('Lose'); }
+        else { tg.showAlert('В следующий раз повезёт!'); recordWheelToHistory('Lose'); loadTransactions(); }
     } catch(e) { tg.showAlert(e.message); }
     finally { wheelBusy=false; appState.isSpinning=false; updateCooldownUI(); }
 }
@@ -134,15 +145,16 @@ async function runGamble() {
     wheelBusy=true;
     const btn=document.getElementById('gamble-spin-btn'); btn.disabled=true;
     try {
+        const attemptedX = 2 ** (pendingWheel.level + 1);
         const d=await wheelApi('gamble',{spin_id:pendingWheel.spin_id,level:pendingWheel.level});
         pendingWheel=d.pending;
         const needle=document.getElementById('gamble-needle');
         needle.style.transition='transform 4s cubic-bezier(0.1, 0.8, 0.2, 1)';
-        needle.style.transform=`translateX(-50%) rotate(${1800+(d.won?90:270)}deg)`;
+        needle.style.transform=`translateX(-50%) rotate(${1800+(d.won?0:180)+5+Math.random()*170}deg)`;
         await new Promise(r=>setTimeout(r,4000));
         document.getElementById('gamble-game-modal').classList.remove('open');
         if (d.won) showPending(d.pending);
-        else { tg.showAlert('Вы потеряли этот выигрыш.'); recordWheelToHistory('Lose (Гэмбл)'); }
+        else { tg.showAlert('Вы потеряли этот выигрыш.'); recordWheelToHistory('Апгрейд Lose ×'+attemptedX); loadTransactions(); }
     } catch(e) { tg.showAlert(e.message); }
     finally { wheelBusy=false; btn.disabled=false; }
 }
