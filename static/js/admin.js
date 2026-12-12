@@ -10,6 +10,7 @@ function handleAdminAuthClick() {
     } else {
         if (appState.isOwner) {
             appState.isAdmin = true;
+            applyAdminPermissions();
             document.getElementById('admin-menu').style.display = 'block';
             document.getElementById('admin-auth-btn').innerHTML = '🚪 Выйти из АдмПрофиль';
             document.getElementById('tab-admin-list').style.display = 'flex';
@@ -36,7 +37,10 @@ async function checkAdminLogin() {
         const data = await res.json();
         if (data.ok) {
             ncAdminSession = data.session;
+            appState.permissions = data.permissions || [];
+            applyAdminPermissions();
             appState.isAdmin = true;
+            applyAdminPermissions();
             document.getElementById('admin-menu').style.display = 'block';
             document.getElementById('admin-auth-btn').innerHTML = '🚪 Выйти из АдмПрофиль';
             tg.showAlert(`Добро пожаловать, ${data.name}!`);
@@ -66,8 +70,8 @@ function renderAdminUsers() {
         return `
         <div class="user-row ${u.is_blocked ? 'blocked' : ''} ${isSel ? 'selected' : ''}" onclick="selectAdminUser(${u.id})">
             <div>
-                <div style="font-size:14px; font-weight:bold;">${u.username} ${u.is_blocked ? '(БАН)' : ''}</div>
-                <div style="font-size:11px; color:var(--text-muted);">${u.nickname} (ID: ${u.id})</div>
+                <div style="font-size:14px; font-weight:bold;">${ncAdminEscape(u.username)} ${u.is_blocked ? '(БАН)' : ''}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${ncAdminEscape(u.nickname)} (ID: ${u.id})</div>
             </div>
             <div>
                 <span style="color:${u.is_blocked ? 'var(--danger)' : 'var(--success)'}; font-weight:bold;">${u.balance.toFixed(2)} ₽</span>
@@ -90,7 +94,7 @@ async function openUserModal(id) {
     document.getElementById('set-balance-input').value = '';
     document.getElementById('admin-promo-for-user').value = '';
     const select = document.getElementById('admin-tariff-select');
-    select.innerHTML = appState.tariffs.map(t => `<option value="${t.id}">${t.desc} (${t.price}₽)</option>`).join('');
+    select.innerHTML = appState.tariffs.map(t => `<option value="${t.id}">${ncAdminEscape(t.desc)} (${t.price}₽)</option>`).join('');
     window.currentManageUser = user;
     
     const res = await fetch(`/api/admin/user_promos/${id}`);
@@ -99,7 +103,7 @@ async function openUserModal(id) {
     if (data.ok && data.user_promos.length > 0) {
         promosDiv.innerHTML = data.user_promos.map(up => `
             <div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid var(--border);">
-                <span>${up.promo_code}</span>
+                <span>${ncAdminEscape(up.promo_code)}</span>
                 <button class="btn btn-danger" style="width:auto; padding:3px 8px; font-size:11px;" onclick="adminRemovePromo(${up.id})">✕</button>
             </div>`).join('');
     } else promosDiv.innerHTML = '<div style="color:var(--text-muted); font-size:12px;">Нет</div>';
@@ -202,7 +206,7 @@ function renderAdminTariffs() {
         <div class="user-row" style="justify-content:flex-start;">
             <div style="flex:1;">
                 <div style="font-weight:bold; color:var(--success);">${t.price} ₽ (${t.days}дн., ${t.devices}устр.)</div>
-                <div style="font-size:12px; color:var(--text-muted);">${t.desc} | Лимит: ${t.limit_count} | Продано: ${t.sold_count}</div>
+                <div style="font-size:12px; color:var(--text-muted);">${ncAdminEscape(t.desc)} | Лимит: ${t.limit_count} | Продано: ${t.sold_count}</div>
             </div>
             <button class="btn btn-danger" style="width:auto; padding:5px 10px; font-size:12px;" onclick="deleteTariff(${t.id})">Удалить</button>
         </div>
@@ -325,7 +329,7 @@ async function fetchAdminPromos() {
         list.innerHTML = data.promos.map(p => `
             <div class="user-row">
                 <div>
-                    <b>${p.code}</b> 
+                    <b>${ncAdminEscape(p.code)}</b> 
                     ${p.discount_percent > 0 ? `| Скидка ${p.discount_percent}% (${p.valid_days}дн.)` : ''}
                     ${p.balance_bonus > 0 ? `| Бонус ${p.balance_bonus}₽` : ''}
                     | ${p.used_count}/${p.usage_limit || '∞'}
@@ -362,25 +366,17 @@ async function deletePromoCode(id) {
 
 // Админы
 async function fetchAdminList() {
-    const content = document.getElementById('admin-list-content');
-    content.innerHTML = 'Загрузка...';
-    try {
-        const res = await fetch(`/api/admin/list?requester_id=${appState.user.tg_id}`);
-        const data = await res.json();
-        if (!data.ok) { content.innerHTML = '<div style="color:var(--danger);">' + data.error + '</div>'; return; }
-        if (data.admins.length === 0) { content.innerHTML = '<div style="color:var(--text-muted);">Пока нет админов</div>'; return; }
-        content.innerHTML = data.admins.map(a => `
-            <div class="user-row" style="justify-content:flex-start;">
-                <div style="flex:1;">
-                    <div style="font-weight:bold;">${a.name}</div>
-                    <div style="font-size:12px; color:var(--text-muted);">
-                        @${a.tg_username} | Логин: <b>${a.login}</b>
-                    </div>
-                </div>
-                <button class="btn btn-danger" style="width:auto; padding:5px 10px; font-size:12px;" onclick="deleteAdminById(${a.id})">Удалить</button>
-            </div>
-        `).join('');
-    } catch(e) { content.innerHTML = 'Ошибка'; }
+ const root=document.getElementById('admin-list-content'); root.textContent='Загрузка...';
+ const r=await fetch(`/api/admin/list?requester_id=${appState.user.tg_id}`); const d=await r.json(); root.textContent='';
+ if(!d.ok){root.textContent=d.error;return;}
+ for(const a of d.admins){
+ const card=document.createElement('div');card.className='card';root.append(card);
+ const title=document.createElement('h3');title.textContent=a.name+' · '+a.login;card.append(title);
+ const id=document.createElement('input');id.placeholder='Telegram ID (число)';id.value=a.tg_id||'';card.append(id);
+ const checks={};for(const [key,label] of Object.entries(ncPermissions)){const l=document.createElement('label');l.style.display='block';const c=document.createElement('input');c.type='checkbox';c.style.width='auto';c.checked=a.permissions.includes(key);checks[key]=c;l.append(c,document.createTextNode(' '+label));card.append(l);}
+ const save=document.createElement('button');save.className='btn';save.textContent='Сохранить права / отозвать сессии';card.append(save);save.onclick=async()=>{const n=Number(id.value);if(!Number.isSafeInteger(n)||n<=0)return tg.showAlert('Введите Telegram ID');const r=await fetch('/api/admin/acl',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({admin_id:a.id,tg_id:n,permissions:Object.keys(checks).filter(k=>checks[k].checked)})});const d=await r.json();tg.showAlert(d.ok?'Сохранено':d.error||'Ошибка');};
+ const del=document.createElement('button');del.className='btn btn-danger';del.textContent='Удалить';del.onclick=()=>deleteAdminById(a.id);card.append(del);
+ }
 }
 
 async function createNewAdmin() {
@@ -442,3 +438,11 @@ function renderSubscriptionEditor(){
  root.append(ncContentNode('h3','Преимущества'));c.benefits.forEach((b,i)=>{const box=ncContentNode('div',null,'card');field(box,b,'icon','Иконка / эмодзи',24);field(box,b,'text','Надпись',300,true);order(box,c.benefits,i);root.append(box);});button(root,'+ Добавить преимущество',()=>{if(c.benefits.length<50){c.benefits.push({icon:'✨',text:'Новое преимущество'});renderSubscriptionEditor();}});
  root.append(ncContentNode('h3','Предпросмотр'),preview);refresh();const save=button(root,'Сохранить изменения',async()=>{save.disabled=true;try{const r=await fetch('/api/admin/subscription-content',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)}),d=await r.json();if(!r.ok||!d.ok)throw Error(typeof d.error==='string'?d.error:typeof d.detail==='string'?d.detail:'Ошибка сохранения');tg.showAlert('Изменения сохранены');}catch(e){tg.showAlert(e.message);}finally{save.disabled=false;}});save.classList.add('btn-success');
 }
+
+const ncPermissions={users:'Просмотр пользователей',add:'Пополнение баланса',set:'Изменение баланса',block:'Блокировка',grant:'Выдача и снятие тарифов',tariffs:'Тарифы',promos:'Промокоды',wheel:'Колесо',cooldown:'Сброс кулдауна',subscription:'Подписка и серверы'};
+const ncTabPermissions={'admin-users':'users','admin-tariffs':'tariffs','admin-wheel':'wheel','admin-promos':'promos','admin-subscription':'subscription'};
+function applyAdminPermissions(){for(const [tab,p] of Object.entries(ncTabPermissions)){const el=document.getElementById('tab-'+tab);if(el)el.style.display=appState.isOwner||(appState.permissions||[]).includes(p)?'flex':'none';}const el=document.getElementById('tab-admin-audit');if(el)el.style.display=appState.isOwner?'flex':'none';}
+async function loadAdminAudit(){const root=document.getElementById('nc-audit');root.textContent='Загрузка...';const r=await fetch('/api/admin/audit');const d=await r.json();root.textContent='';for(const a of d.items||[]){const el=document.createElement('div');el.className='card';el.textContent=a.created+' UTC · '+a.actor+' · '+a.action+' · '+a.details;root.append(el);}}
+async function ncBlock(){const u=window.currentManageUser;if(!u)return;const r=await fetch('/api/admin/block',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tg_id:u.id,is_blocked:!u.is_blocked})});const d=await r.json();tg.showAlert(d.ok?'Статус изменён':d.error||'Ошибка');if(d.ok){closeUserModal();fetchAdminUsers();}}
+
+function ncAdminEscape(v){const e=document.createElement("span");e.textContent=String(v??"");return e.innerHTML;}
