@@ -130,6 +130,9 @@ async function loadTransactions() {
             const sign = t.amount >= 0 ? '+' : '';
             const color = t.amount >= 0 ? 'var(--success)' : 'var(--danger)';
             let label = icons[t.type] || t.type;
+            if (t.type === 'wheel_lose') label = '🎡 Колесо — Lose';
+            if (/^wheel_upgrade_lose_\d+$/.test(t.type)) label = '🎡 Колесо (апгрейд) — Lose ×' + t.type.split('_').pop();
+            if (t.type === 'payment_confirmed') label = '💰 Пополнение';
             if (t.type && t.type.startsWith('promo_discount_')) {
                 const pct = t.type.replace('promo_discount_', '');
                 label = `🎁 Промокод (Скид. ${pct}%)`;
