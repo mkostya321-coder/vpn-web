@@ -81,6 +81,17 @@ async def lifespan(app: FastAPI):
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor (id INTEGER PRIMARY KEY CHECK(id=1), stamp INTEGER NOT NULL, payload TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_events (id INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, state TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_monitor_alert (id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, country TEXT NOT NULL, flag TEXT NOT NULL, ip TEXT NOT NULL, digest TEXT, mode TEXT NOT NULL DEFAULT 'active')"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_latest (node INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, payload TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_history (node INTEGER, stamp INTEGER, cpu REAL, ram REAL, rx REAL, tx REAL, PRIMARY KEY(node,stamp))"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_events (id INTEGER PRIMARY KEY, node INTEGER, stamp INTEGER, state TEXT)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_alert (node INTEGER PRIMARY KEY, state TEXT)"))
+        inserted = await db.execute(text("INSERT OR IGNORE INTO nc_nodes(id,name,country,flag,ip) VALUES (1,'NC-VPN-01','Германия','🇩🇪','')"))
+        if inserted.rowcount:
+            await db.execute(text("INSERT INTO nc_node_latest SELECT 1,stamp,payload FROM nc_monitor"))
+            await db.execute(text("INSERT INTO nc_node_history SELECT 1,stamp,cpu,ram,rx,tx FROM nc_monitor_history"))
+            await db.execute(text("INSERT INTO nc_node_events(node,stamp,state) SELECT 1,stamp,state FROM nc_monitor_events"))
+            await db.execute(text("INSERT INTO nc_node_alert SELECT 1,state FROM nc_monitor_alert"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_reset (kind TEXT PRIMARY KEY, last_id INTEGER NOT NULL, reset_at TEXT NOT NULL)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_analytics_excluded (uid INTEGER PRIMARY KEY)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_expenses (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, label TEXT NOT NULL, day TEXT NOT NULL)"))
@@ -345,7 +356,7 @@ login_attempts = {}
 PERMS = {"users", "add", "set", "block", "grant", "tariffs", "promos", "wheel", "cooldown", "subscription", "analytics", "monitoring"}
 
 def required_permission(path, method):
-    if path == "/api/admin/monitoring": return "monitoring"
+    if path.startswith("/api/admin/monitoring"): return "monitoring"
     if path.startswith("/api/admin/analytics"): return "analytics"
     if path == "/api/users/all": return "users"
     if path.startswith("/api/tariffs"): return "tariffs"
@@ -1286,9 +1297,14 @@ def nc_monitor_rates(now, data, prev):
 
 @app.post("/monitor/ingest")
 async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
+    supplied = request.headers.get("X-NC-Monitor-Key", "")
+    if not 32 <= len(supplied) <= 256 or not supplied.isascii(): raise HTTPException(403, "Forbidden")
     key = os.getenv("NC_MONITOR_KEY", "")
-    if len(key) < 32 or not hmac.compare_digest(request.headers.get("X-NC-Monitor-Key", ""), key):
-        raise HTTPException(403, "Forbidden")
+    digest = hashlib.sha256(supplied.encode()).hexdigest()
+    async with async_session() as db:
+        nodes = (await db.execute(text("SELECT id,digest,mode FROM nc_nodes"))).all()
+    node = next((r[0] for r in nodes if r[2] != "disabled" and ((r[1] and hmac.compare_digest(r[1],digest)) or (r[0]==1 and not r[1] and len(key)>=32 and hmac.compare_digest(key,supplied)))), None)
+    if node is None: raise HTTPException(403, "Forbidden")
     data = sample.model_dump()
     if sample.cpu is not None and not 0 <= sample.cpu <= 100:
         raise HTTPException(400, "Invalid CPU")
@@ -1299,17 +1315,17 @@ async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
     async with async_session() as db:
         await db.execute(text("BEGIN IMMEDIATE"))
         now = int(time.time())
-        prev = (await db.execute(text("SELECT stamp,payload FROM nc_monitor WHERE id=1"))).first()
+        prev = (await db.execute(text("SELECT stamp,payload FROM nc_node_latest WHERE node=:n"), {"n":node})).first()
         rx, tx = nc_monitor_rates(now, data, prev)
         data.update(rx_mbps=rx, tx_mbps=tx)
-        await db.execute(text("INSERT OR REPLACE INTO nc_monitor_history VALUES (:t,:cpu,:ram,:rx,:tx)"), {"t":now,"cpu":sample.cpu,"ram":100*sample.ram_used/sample.ram_total,"rx":rx,"tx":tx})
-        await db.execute(text("DELETE FROM nc_monitor_history WHERE stamp < :cut"), {"cut":now-7*86400})
-        await db.execute(text("INSERT INTO nc_monitor VALUES (1,:t,:p) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"), {"t":now,"p":json.dumps(data)})
+        await db.execute(text("INSERT OR REPLACE INTO nc_node_history VALUES (:n,:t,:cpu,:ram,:rx,:tx)"), {"n":node,"t":now,"cpu":sample.cpu,"ram":100*sample.ram_used/sample.ram_total,"rx":rx,"tx":tx})
+        await db.execute(text("DELETE FROM nc_node_history WHERE stamp < :cut"), {"cut":now-7*86400})
+        await db.execute(text("INSERT INTO nc_node_latest VALUES (:n,:t,:p) ON CONFLICT(node) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"), {"n":node,"t":now,"p":json.dumps(data)})
         await db.commit()
     return {"ok":True}
 
-async def nc_monitor_snapshot(db):
-    row = (await db.execute(text("SELECT stamp,payload FROM nc_monitor WHERE id=1"))).first()
+async def nc_monitor_snapshot(db, node):
+    row = (await db.execute(text("SELECT stamp,payload FROM nc_node_latest WHERE node=:n"), {"n":node})).first()
     if not row: return {"state":"waiting","sample":None,"stamp":None}
     data=json.loads(row[1]); age=max(0,int(time.time())-row[0]); issues=[]
     if age>180: issues.append("Нет телеметрии более 3 минут")
@@ -1321,34 +1337,78 @@ async def nc_monitor_snapshot(db):
     return {"state":"stale" if age>180 else "warning" if issues else "online","sample":data,"stamp":row[0],"issues":issues}
 
 @app.get("/api/admin/monitoring")
-async def nc_monitor_view():
+async def nc_monitor_view(node: int = 1):
     async with async_session() as db:
-        result=await nc_monitor_snapshot(db)
+        result=await nc_monitor_snapshot(db,node)
         cutoff=int(time.time())-86400
-        rows=(await db.execute(text("SELECT stamp/300*300 AS stamp, AVG(cpu) AS cpu, AVG(ram) AS ram, AVG(rx) AS rx, AVG(tx) AS tx FROM nc_monitor_history WHERE stamp>=:cut GROUP BY stamp/300 ORDER BY stamp/300"), {"cut":cutoff})).all()
+        rows=(await db.execute(text("SELECT stamp/300*300 AS stamp, AVG(cpu) AS cpu, AVG(ram) AS ram, AVG(rx) AS rx, AVG(tx) AS tx FROM nc_node_history WHERE node=:n AND stamp>=:cut GROUP BY stamp/300 ORDER BY stamp/300"), {"cut":cutoff,"n":node})).all()
         result["history"]=[dict(r._mapping) for r in rows]
-        stats=(await db.execute(text("SELECT COUNT(*) AS count, AVG(cpu) AS cpu_avg, MAX(cpu) AS cpu_max, AVG(ram) AS ram_avg, MAX(ram) AS ram_max, AVG(rx) AS rx_avg, MAX(rx) AS rx_max, AVG(tx) AS tx_avg, MAX(tx) AS tx_max FROM nc_monitor_history WHERE stamp>=:cut"), {"cut":cutoff})).first()
+        stats=(await db.execute(text("SELECT COUNT(*) AS count, AVG(cpu) AS cpu_avg, MAX(cpu) AS cpu_max, AVG(ram) AS ram_avg, MAX(ram) AS ram_max, AVG(rx) AS rx_avg, MAX(rx) AS rx_max, AVG(tx) AS tx_avg, MAX(tx) AS tx_max FROM nc_node_history WHERE node=:n AND stamp>=:cut"), {"cut":cutoff,"n":node})).first()
         result["stats"]=dict(stats._mapping)
-        result["events"]=[dict(r._mapping) for r in (await db.execute(text("SELECT stamp,state FROM nc_monitor_events ORDER BY id DESC LIMIT 30"))).all()]
+        result["events"]=[dict(r._mapping) for r in (await db.execute(text("SELECT stamp,state FROM nc_node_events WHERE node=:n ORDER BY id DESC LIMIT 30"), {"n":node})).all()]
     return result
 
 async def nc_monitor_check():
-    if not os.getenv("NC_MONITOR_KEY"): return
     async with async_session() as db:
-        s=await nc_monitor_snapshot(db)
-        if s["state"]=="waiting": return
-        state="; ".join(s.get("issues",[])) or "OK"
-        old=(await db.execute(text("SELECT state FROM nc_monitor_alert WHERE id=1"))).scalar_one_or_none()
+        nodes=(await db.execute(text("SELECT id,name FROM nc_nodes WHERE mode='active'"))).all()
+        await db.execute(text("DELETE FROM nc_node_history WHERE stamp<:cut"),{"cut":int(time.time())-7*86400})
         await db.commit()
-        if old==state: return
-        token=os.getenv("BOT_TOKEN"); owner=os.getenv("OWNER_ID")
-        if token and owner and (old is not None or state!="OK"):
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-                    async with session.post(f"https://api.telegram.org/bot{token}/sendMessage",json={"chat_id":owner,"text":"NC VPN | Мониторинг: "+state}) as r:
-                        if r.status!=200: return
-            except Exception: return
-        await db.execute(text("INSERT INTO nc_monitor_alert VALUES (1,:s) ON CONFLICT(id) DO UPDATE SET state=excluded.state"),{"s":state})
-        await db.execute(text("INSERT INTO nc_monitor_events(stamp,state) VALUES (:t,:s)"),{"t":int(time.time()),"s":state})
-        await db.execute(text("DELETE FROM nc_monitor_events WHERE id NOT IN (SELECT id FROM nc_monitor_events ORDER BY id DESC LIMIT 1000)"))
+    for node,name in nodes:
+        async with async_session() as db:
+            s=await nc_monitor_snapshot(db,node)
+            if s["state"]=="waiting": continue
+            state="; ".join(s.get("issues",[])) or "OK"
+            old=(await db.execute(text("SELECT state FROM nc_node_alert WHERE node=:n"),{"n":node})).scalar_one_or_none()
+            await db.commit()
+            if old==state: continue
+            token=os.getenv("BOT_TOKEN"); owner=os.getenv("OWNER_ID")
+            if token and owner and (old is not None or state!="OK"):
+                try:
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                        async with session.post(f"https://api.telegram.org/bot{token}/sendMessage",json={"chat_id":owner,"text":f"NC VPN | {name}: {state}"}) as r:
+                            if r.status!=200: continue
+                except Exception: continue
+            await db.execute(text("INSERT INTO nc_node_alert VALUES (:n,:s) ON CONFLICT(node) DO UPDATE SET state=excluded.state"),{"n":node,"s":state})
+            await db.execute(text("INSERT INTO nc_node_events(node,stamp,state) VALUES (:n,:t,:s)"),{"n":node,"t":int(time.time()),"s":state})
+            await db.execute(text("DELETE FROM nc_node_events WHERE node=:n AND id NOT IN (SELECT id FROM nc_node_events WHERE node=:n ORDER BY id DESC LIMIT 1000)"),{"n":node})
+            await db.commit()
+
+@app.get("/api/admin/monitoring/nodes")
+async def nc_nodes_view():
+    async with async_session() as db:
+        rows=(await db.execute(text("SELECT id,name,country,flag,ip,mode FROM nc_nodes ORDER BY id"))).all()
+        result=[]
+        for row in rows:
+            d=dict(row._mapping); snap=await nc_monitor_snapshot(db,d["id"])
+            d.update(snap); result.append(d)
+        return {"nodes":result}
+
+class NCNodeEdit(BaseModel):
+    id: int = 0
+    name: str
+    country: str
+    flag: str = "🌐"
+    ip: str = ""
+    mode: str = "active"
+    rotate: bool = False
+
+@app.post("/api/admin/monitoring/nodes")
+async def nc_nodes_edit(data: NCNodeEdit, request: Request):
+    if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
+    if not (1<=len(data.name.strip())<=60 and 1<=len(data.country.strip())<=60 and len(data.flag)<=16 and len(data.ip)<=64 and data.mode in ("active","maintenance","disabled")):
+        raise HTTPException(400,"Некорректные настройки")
+    if data.ip:
+        import ipaddress
+        try: ipaddress.ip_address(data.ip)
+        except ValueError: raise HTTPException(400,"Некорректный IP")
+    key=secrets.token_hex(32) if not data.id or data.rotate else None
+    args={"n":data.id,"name":data.name.strip(),"country":data.country.strip(),"flag":data.flag,"ip":data.ip,"mode":data.mode,"digest":hashlib.sha256(key.encode()).hexdigest() if key else None}
+    async with async_session() as db:
+        await db.execute(text("BEGIN IMMEDIATE"))
+        if data.id:
+            r=await db.execute(text("UPDATE nc_nodes SET name=:name,country=:country,flag=:flag,ip=:ip,mode=:mode,digest=COALESCE(:digest,digest) WHERE id=:n"),args)
+            if not r.rowcount: raise HTTPException(404,"Сервер не найден")
+        else:
+            await db.execute(text("INSERT INTO nc_nodes(name,country,flag,ip,mode,digest) VALUES (:name,:country,:flag,:ip,:mode,:digest)"),args)
         await db.commit()
+    return {"ok":True,"key":key}
