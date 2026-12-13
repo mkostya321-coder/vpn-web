@@ -544,7 +544,15 @@ async function ncLoadNodes(){
  for(const n of ncNodes){const b=document.createElement('button');b.className='btn';b.style.marginTop='8px';b.textContent=`${n.flag} ${n.name} · ${n.country} · ${n.mode==='active'?n.state:n.mode}`;b.onclick=()=>{ncSelectedNode=n.id;loadNcMonitoring();};if(n.id===ncSelectedNode)b.style.outline='2px solid white';root.append(b);}
  document.getElementById('nc-node-owner').style.display=appState.isOwner?'block':'none';
 }
+function ncCancelNode(){
+ if(document.getElementById("nc-node-save").disabled)return;
+ document.getElementById("nc-node-form").style.display="none";
+ document.getElementById("nc-node-rotate").checked=false;
+ for(const k of ["name","country","flag","ip"])document.getElementById("nc-node-"+k).value="";
+}
 function ncEditNode(add){
+ if(document.getElementById("nc-node-save").disabled)return;
+ document.getElementById("nc-node-title").textContent=add?"Добавление сервера":"Настройки сервера";
  const n=add?{}:ncNodes.find(n=>n.id===ncSelectedNode)||{};
  document.getElementById('nc-node-id').value=n.id||0;
  for(const k of ['name','country','flag','ip','mode'])document.getElementById('nc-node-'+k).value=n[k]||({flag:'🌐',mode:'active'}[k]||'');
