@@ -517,9 +517,11 @@ function ncMonitorChart(history, key, label, unit, fixedMax, color){
  for(const p of points){path+=(prev&&p.stamp-prev.stamp<=300?' L':' M')+x(p).toFixed(2)+' '+y(p).toFixed(2);prev=p;}
  return `<div style="margin:18px 0"><b>${label}</b><small style="float:right">${max.toFixed(1)} ${unit}</small><svg viewBox="0 0 300 100" width="100%" height="100" preserveAspectRatio="none" style="background:#ffffff08;border-bottom:1px solid var(--border)"><path d="M0 50 H300" stroke="#ffffff22"/><path d="${path}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/>${points.map(p=>`<circle cx="${x(p)}" cy="${y(p)}" r="1.5" fill="${color}"/>`).join('')}</svg><small style="color:var(--text-muted)">${points.length?'−24 ч. · Сейчас':'Ожидание данных'}</small></div>`;
 }
+let ncSelectedNode=1, ncNodes=[], ncMonitorBusy=false;
 async function loadNcMonitoring(){
+ if(ncMonitorBusy)return; ncMonitorBusy=true;
  const root=document.getElementById('nc-monitor-results');
- try{const r=await fetch('/api/admin/monitoring');if(!r.ok)throw Error();const d=await r.json();
+ try{await ncLoadNodes(); const r=await fetch('/api/admin/monitoring?node='+ncSelectedNode);if(!r.ok)throw Error();const d=await r.json();
  const s=d.sample; const esc=ncAdminEscape; const gib=n=>(n/1073741824).toFixed(2)+' ГиБ';
  root.innerHTML='<div class="card"><h3>'+({waiting:'Ожидание агента',stale:'Нет свежих данных',warning:'Внимание',online:'Телеметрия поступает'}[d.state]||'Неизвестно')+'</h3>'+ (d.stamp?'<p>Обновлено: '+new Date(d.stamp*1000).toLocaleString()+'</p>':'')+'</div>';
  if(s){const metric=(name,pct,detail)=>`<div style="margin:14px 0">${name}: ${detail}<div style="background:var(--border);height:7px;border-radius:8px;margin-top:6px"><div style="background:var(--accent);height:7px;border-radius:8px;width:${Math.max(0,Math.min(100,pct))}%"></div></div></div>`;
@@ -529,6 +531,30 @@ async function loadNcMonitoring(){
  const history=d.history||[], stats=d.stats||{};
  root.innerHTML+='<div class="card"><h3>Нагрузка за 24 часа</h3><small>Средние значения за 5 минут. Пропуски не заполняются.</small>'+[['cpu','CPU','%',100,'#429aff'],['ram','RAM','%',100,'#34c759'],['rx','RX','Мбит/с',null,'#429aff'],['tx','TX','Мбит/с',null,'#ff9500']].map(([k,l,u,m,c])=>ncMonitorChart(history,k,l,u,m,c)+`<small>Среднее: ${fmt(stats[k+'_avg'])} · Пик: ${fmt(stats[k+'_max'])} ${u}</small>`).join('')+'</div>';
  root.innerHTML+='<div class="card"><h3>История событий</h3>'+ (d.events||[]).map(e=>'<p>'+new Date(e.stamp*1000).toLocaleString()+' — '+esc(e.state)+'</p>').join('')+'</div>';
- }catch(e){root.textContent='Не удалось загрузить мониторинг';}
+ }catch(e){root.textContent='Не удалось загрузить мониторинг';}finally{ncMonitorBusy=false;}
 }
 setInterval(()=>{const v=document.getElementById('view-admin-monitoring');if(appState.isAdmin&&v&&v.style.display==='block')loadNcMonitoring();},30000);
+
+async function ncLoadNodes(){
+ const r=await fetch('/api/admin/monitoring/nodes'); if(!r.ok)throw Error(); ncNodes=(await r.json()).nodes;
+ const root=document.getElementById('nc-node-list'); root.replaceChildren();
+ const fresh=ncNodes.filter(n=>n.mode==='active'&&['online','warning'].includes(n.state));
+ const sum=k=>fresh.reduce((v,n)=>v+(Number.isFinite(n.sample?.[k])?n.sample[k]:0),0).toFixed(2);
+ const info=document.createElement('p');info.textContent=`Серверов: ${ncNodes.length} · Свежие данные: ${fresh.length} · RX/TX: ${sum('rx_mbps')} / ${sum('tx_mbps')} Мбит/с (известные значения)`;root.append(info);
+ for(const n of ncNodes){const b=document.createElement('button');b.className='btn';b.style.marginTop='8px';b.textContent=`${n.flag} ${n.name} · ${n.country} · ${n.mode==='active'?n.state:n.mode}`;b.onclick=()=>{ncSelectedNode=n.id;loadNcMonitoring();};if(n.id===ncSelectedNode)b.style.outline='2px solid white';root.append(b);}
+ document.getElementById('nc-node-owner').style.display=appState.isOwner?'block':'none';
+}
+function ncEditNode(add){
+ const n=add?{}:ncNodes.find(n=>n.id===ncSelectedNode)||{};
+ document.getElementById('nc-node-id').value=n.id||0;
+ for(const k of ['name','country','flag','ip','mode'])document.getElementById('nc-node-'+k).value=n[k]||({flag:'🌐',mode:'active'}[k]||'');
+ document.getElementById('nc-node-rotate').checked=false;document.getElementById('nc-node-form').style.display='block';
+}
+async function ncSaveNode(){
+ const b=document.getElementById('nc-node-save');b.disabled=true;
+ try{const data={id:Number(document.getElementById('nc-node-id').value),rotate:document.getElementById('nc-node-rotate').checked};for(const k of ['name','country','flag','ip','mode'])data[k]=document.getElementById('nc-node-'+k).value.trim();
+ if(data.rotate&&!window.confirm('Старый ключ перестанет работать. Продолжить?'))return;
+ const r=await fetch('/api/admin/monitoring/nodes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const d=await r.json();if(!r.ok||!d.ok)throw Error();
+ document.getElementById('nc-node-form').style.display='none';const key=document.getElementById('nc-node-key');key.style.display=d.key?'block':'none';key.value=d.key||'';if(d.key)tg.showAlert('Скопируйте новый ключ. Повторно он не отображается.');await loadNcMonitoring();
+ }catch(e){tg.showAlert('Не удалось сохранить сервер');}finally{b.disabled=false;}
+}
