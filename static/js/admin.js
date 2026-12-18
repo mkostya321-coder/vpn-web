@@ -53,6 +53,7 @@ async function checkAdminLogin() {
 
 async function fetchAdminUsers() {
     const list = document.getElementById('admin-users-list');
+    document.getElementById('nc-message-all').style.display=appState.isOwner?'block':'none';
     list.innerHTML = 'Загрузка...';
     try {
         const res = await fetch('/api/users/all');
@@ -96,6 +97,12 @@ async function openUserModal(id) {
     const select = document.getElementById('admin-tariff-select');
     select.innerHTML = appState.tariffs.map(t => `<option value="${t.id}">${ncAdminEscape(t.desc)} (${t.price}₽)</option>`).join('');
     window.currentManageUser = user;
+    document.getElementById('nc-user-owner-actions').style.display=appState.isOwner?'block':'none';
+    document.getElementById('nc-pay-details').open=false;
+    document.getElementById('nc-pay-amount').value='';
+    document.getElementById('nc-pay-reference').value='';
+    document.getElementById('nc-pay-confirmed').checked=false;
+    document.getElementById('nc-pay-status').textContent='';
     
     const res = await fetch(`/api/admin/user_promos/${id}`);
     const data = await res.json();
@@ -247,57 +254,120 @@ function toggleWheelValueInput() {
     else { val.disabled = false; val.style.opacity = '1'; }
 }
 
-function renderAdminWheelList() {
-    const list = document.getElementById('admin-wheel-list');
-    list.innerHTML = appState.wheelItems.map(item => {
-        const label = item.prize_type === 'other' ? 'Приз' : `${item.value}₽`;
-        return `
-        <div class="wheel-item-row" data-id="${item.id}" style="border-left-color:${item.color};">
-            <div style="font-weight:bold; font-size:14px;">${item.label} <span style="color:var(--success); font-size:12px;">(${label})</span></div>
-            <div><button class="btn btn-danger" style="width:auto; padding:5px 10px; font-size:12px;" onclick="deleteWheelItem(${item.id})">✕</button></div>
-        </div>`;
-    }).join('');
-    new Sortable(list, {
-        animation: 150,
-        onEnd: async () => {
-            const ids = Array.from(list.querySelectorAll('.wheel-item-row')).map(el => parseInt(el.getAttribute('data-id')));
-            await fetch('/api/wheel_items/order', {
-                method: 'POST', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({items: ids})
-            });
-            const res = await fetch('/api/wheel_items');
-            const data = await res.json();
-            appState.wheelItems = data.items;
-            drawWheel();
-        }
-    });
+let ncSectorBusy=false,ncSectorDrag=null;
+function ncSectorStatus(message){document.getElementById('nc-sector-status').textContent=message;}
+function ncSectorIds(){return [...document.getElementById('admin-wheel-list').querySelectorAll('.wheel-item-row')].map(e=>Number(e.dataset.id));}
+function ncSectorColor(color){if(/^#[a-f0-9]{6}$/i.test(color||''))return color;if(/^#[a-f0-9]{3}$/i.test(color||''))return '#'+[...color.slice(1)].map(c=>c+c).join('');return '#42688d';}
+async function ncAdminJson(url,options){
+ const r=await fetch(url,options);let d;try{d=await r.json();}catch(e){throw Error('Ошибка ответа сервера');}
+ if(!r.ok||!d.ok)throw Error(typeof d.error==='string'?d.error:typeof d.detail==='string'?d.detail:'Ошибка сервера');
+ return d;
 }
-
-async function addWheelItem() {
-    const label = document.getElementById('new-wheel-label').value;
-    const type = document.getElementById('new-wheel-type').value;
-    const value = document.getElementById('new-wheel-value').value;
-    const color = document.getElementById('new-wheel-color').value;
-    if (!label) return tg.showAlert('Введите текст!');
-    await fetch('/api/wheel_items', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({label, color, value: parseInt(value) || 0, prize_type: type})
-    });
-    const res = await fetch('/api/wheel_items');
-    const data = await res.json();
-    appState.wheelItems = data.items;
-    renderAdminWheelList();
-    drawWheel();
-    tg.showAlert('Добавлено!');
+function ncJsonPost(body){return {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};}
+async function ncReloadSectors(){
+ const d=await ncAdminJson('/api/wheel_items');appState.wheelItems=d.items;renderAdminWheelList();drawWheel();
 }
-
-async function deleteWheelItem(id) {
-    await fetch(`/api/wheel_items/${id}`, {method: 'DELETE'});
-    const res = await fetch('/api/wheel_items');
-    const data = await res.json();
-    appState.wheelItems = data.items;
-    renderAdminWheelList();
-    drawWheel();
+function renderAdminWheelList(){
+ if(ncSectorDrag)return;
+ const list=document.getElementById('admin-wheel-list');list.replaceChildren();
+ const count=document.getElementById('nc-sector-count');count.textContent='('+appState.wheelItems.length+')';
+ for(const item of appState.wheelItems){
+   const row=document.createElement('div');row.className='wheel-item-row';row.dataset.id=String(item.id);row.style.setProperty('--sector',ncSectorColor(item.color));
+   const remove=document.createElement('button');remove.type='button';remove.className='nc-sector-delete';remove.textContent='✕';remove.setAttribute('aria-label','Удалить '+item.label);remove.onclick=()=>deleteWheelItem(item.id);
+   const handle=document.createElement('button');handle.type='button';handle.className='nc-sector-handle';handle.setAttribute('aria-label','Переместить '+item.label+' (стрелки вверх/вниз на клавиатуре)');handle.append(document.createElement('i'));
+   const desc=document.createElement('div');desc.className='nc-sector-desc';const name=document.createElement('strong');name.textContent=item.label;
+   const val=document.createElement('small');val.textContent=item.prize_type==='other'?'Приз / заявка':item.value+' ₽';desc.append(name,val);
+   const swatch=document.createElement('span');swatch.className='nc-sector-swatch';row.append(remove,handle,desc,swatch);list.append(row);
+   handle.onpointerdown=e=>ncSectorDragStart(e,list,row);
+   handle.onkeydown=e=>{
+     if(ncSectorBusy||ncSectorDrag||!['ArrowUp','ArrowDown'].includes(e.key))return;
+     e.preventDefault();const before=ncSectorIds();
+     if(e.key==='ArrowUp'&&row.previousElementSibling)list.insertBefore(row,row.previousElementSibling);
+     else if(e.key==='ArrowDown'&&row.nextElementSibling)list.insertBefore(row.nextElementSibling,row);
+     else return;
+     ncSaveSectorOrder(before);
+   };
+ }
+ list.onpointermove=ncSectorDragMove;list.onpointerup=e=>ncSectorDragEnd(e,false);list.onpointercancel=e=>ncSectorDragEnd(e,true);
+ list.onlostpointercapture=e=>{if(ncSectorDrag&&e.pointerId===ncSectorDrag.id)ncSectorDragEnd(e,true);};
+ list.oncontextmenu=e=>{if(ncSectorDrag||e.target.closest('.nc-sector-handle'))e.preventDefault();};
+}
+function ncSectorScrollParent(el){
+ for(let p=el.parentElement;p&&p!==document.body;p=p.parentElement){const style=getComputedStyle(p);if(/auto|scroll/.test(style.overflowY)&&p.scrollHeight>p.clientHeight+1)return p;}
+ return document.scrollingElement||document.documentElement;
+}
+function ncSectorDragStart(e,list,row){
+ if(ncSectorBusy||ncSectorDrag||e.button!==0)return;
+ e.preventDefault();
+ const rect=row.getBoundingClientRect(),ghost=row.cloneNode(true);
+ ghost.classList.add('nc-sector-floating');ghost.removeAttribute('data-id');ghost.setAttribute('aria-hidden','true');
+ ghost.querySelectorAll('button').forEach(b=>b.tabIndex=-1);
+ ghost.style.width=rect.width+'px';ghost.style.height=rect.height+'px';ghost.style.left=rect.left+'px';ghost.style.top=rect.top+'px';
+ const d={id:e.pointerId,list,row,ghost,before:ncSectorIds(),x:e.clientX,y:e.clientY,dx:e.clientX-rect.left,dy:e.clientY-rect.top,scroller:ncSectorScrollParent(list),raf:0};
+ try{list.setPointerCapture(e.pointerId);}catch(err){return;}
+ ncSectorDrag=d;row.classList.add('nc-sector-placeholder');document.body.append(ghost);
+ ncSectorStatus('Перемещение…');
+ d.raf=requestAnimationFrame(ncSectorDragFrame);
+}
+function ncSectorDragLayout(d){
+ d.ghost.style.left=(d.x-d.dx)+'px';d.ghost.style.top=(d.y-d.dy)+'px';
+ // Move only after crossing a neighbouring row centre. The ghost never snaps to the list.
+ let next=d.row.nextElementSibling;
+ while(next){const r=next.getBoundingClientRect();if(d.y<=r.top+r.height/2)break;d.list.insertBefore(next,d.row);next=d.row.nextElementSibling;}
+ let prev=d.row.previousElementSibling;
+ while(prev){const r=prev.getBoundingClientRect();if(d.y>=r.top+r.height/2)break;d.list.insertBefore(d.row,prev);prev=d.row.previousElementSibling;}
+}
+function ncSectorDragMove(e){
+ const d=ncSectorDrag;if(!d||e.pointerId!==d.id)return;
+ e.preventDefault();d.x=e.clientX;d.y=e.clientY;ncSectorDragLayout(d);
+}
+function ncSectorDragFrame(){
+ const d=ncSectorDrag;if(!d)return;
+ const doc=d.scroller===document.scrollingElement||d.scroller===document.documentElement;
+ const rect=doc?{top:0,bottom:window.innerHeight}:d.scroller.getBoundingClientRect();
+ const top=Math.max(0,rect.top),bottom=Math.min(window.innerHeight,rect.bottom);
+ const edge=Math.min(65,Math.max(20,(bottom-top)/4));
+ let delta=0;if(d.y<top+edge)delta=-Math.min(16,(top+edge-d.y)/3);else if(d.y>bottom-edge)delta=Math.min(16,(d.y-(bottom-edge))/3);
+ if(delta){if(doc)window.scrollBy(0,delta);else d.scroller.scrollTop+=delta;ncSectorDragLayout(d);}
+ d.raf=requestAnimationFrame(ncSectorDragFrame);
+}
+function ncSectorRestoreOrder(ids){
+ const list=document.getElementById('admin-wheel-list'),map=new Map([...list.children].map(r=>[Number(r.dataset.id),r]));
+ for(const id of ids){const row=map.get(id);if(row)list.append(row);}
+}
+function ncSectorDragEnd(e,cancel){
+ const d=ncSectorDrag;if(!d||e.pointerId!==d.id)return;
+ ncSectorDrag=null;cancelAnimationFrame(d.raf);d.ghost.remove();d.row.classList.remove('nc-sector-placeholder');
+ if(d.list.hasPointerCapture(d.id))d.list.releasePointerCapture(d.id);
+ if(cancel){ncSectorRestoreOrder(d.before);ncSectorStatus('Перемещение отменено');return;}
+ ncSaveSectorOrder(d.before);
+}
+async function ncSaveSectorOrder(before){
+ const ids=ncSectorIds();
+ if(ids.join(',')===before.join(',')){ncSectorStatus('Порядок не изменён');return;}
+ if(ncSectorBusy){ncSectorRestoreOrder(before);return;}
+ ncSectorBusy=true;ncSectorStatus('Сохраняем порядок…');
+ try{
+   await ncAdminJson('/api/wheel_items/order',ncJsonPost({items:ids}));
+   const map=new Map(appState.wheelItems.map(i=>[i.id,i]));appState.wheelItems=ids.map(id=>map.get(id));drawWheel();ncSectorStatus('Порядок сохранён ✓');
+ }catch(e){ncSectorRestoreOrder(before);ncSectorStatus('Не удалось сохранить порядок');try{await ncReloadSectors();}catch(_){ }tg.showAlert(e.message);}
+ finally{ncSectorBusy=false;}
+}
+async function addWheelItem(){
+ if(ncSectorBusy||ncSectorDrag)return;
+ const label=document.getElementById('new-wheel-label').value.trim(),type=document.getElementById('new-wheel-type').value,field=document.getElementById('new-wheel-value'),value=type==='other'?0:Number(field.value),color=document.getElementById('new-wheel-color').value;
+ if(!label||label.length>80||!Number.isInteger(value)||value<0||value>1000000||type==='topup'&&field.value==='')return tg.showAlert('Введите название и корректную целую сумму');
+ const btn=document.getElementById('nc-sector-add-button');ncSectorBusy=true;btn.disabled=true;
+ try{await ncAdminJson('/api/wheel_items',ncJsonPost({label,color,value,prize_type:type}));await ncReloadSectors();document.getElementById('new-wheel-label').value='';field.value=type==='other'?'0':'';ncSectorStatus('Сектор добавлен ✓');}
+ catch(e){tg.showAlert(e.message);}finally{btn.disabled=false;ncSectorBusy=false;}
+}
+async function deleteWheelItem(id){
+ if(ncSectorBusy||ncSectorDrag)return;
+ if(!await ncConfirm('Удалить этот сектор?'))return;
+ if(ncSectorBusy||ncSectorDrag)return;
+ ncSectorBusy=true;
+ try{await ncAdminJson('/api/wheel_items/'+id,{method:'DELETE'});await ncReloadSectors();ncSectorStatus('Сектор удалён');}
+ catch(e){tg.showAlert(e.message);}finally{ncSectorBusy=false;}
 }
 
 function toggleWheelVisibility() {
@@ -471,8 +541,8 @@ async function loadNcAnalytics(){
  const root=document.getElementById('nc-analytics-results'); root.textContent='Загрузка…';
  try {
  const r=await fetch('/api/admin/analytics?period='+document.getElementById('nc-analytics-period').value+'&full='+document.getElementById('nc-analytics-full').checked); const d=await r.json(); if(!r.ok||!d.ok)throw Error(); ncAnalyticsData=d;
- const t=d.totals, expenses=d.expenses.reduce((n,x)=>n+x.amount/100,0), paid=t.payment_confirmed||0;
- const metrics=[['Реальные пополнения',paid],['Расходы компании',expenses],['Денежный результат',paid-expenses],['Баланс клиентов',d.balance],['Баланс сотрудников',d.staff_balance],['Ежедневные списания',-(t.daily_charge||0)],['Покупки тарифов',-(t.tariff_buy||0)],['Выигрыши',t.wheel_win||0],['Промокоды',t.promo_bonus||0],['Ручные пополнения',t.admin_add||0],['Ручные изменения (нетто)',t.admin_set||0],['Тестовые пополнения',t.topup||0],['Возвраты на баланс',t.tariff_cancel||0]];
+ const t=d.totals, expenses=d.expenses.reduce((n,x)=>n+x.amount/100,0), paid=(t.payment_confirmed||0)+(t.payment_manual||0);
+ const metrics=[['Реальные пополнения',paid],['PAY (вручную)',t.payment_manual||0],['Расходы компании',expenses],['Денежный результат',paid-expenses],['Баланс клиентов',d.balance],['Баланс сотрудников',d.staff_balance],['Ежедневные списания',-(t.daily_charge||0)],['Покупки тарифов',-(t.tariff_buy||0)],['Выигрыши',t.wheel_win||0],['Промокоды',t.promo_bonus||0],['Ручные пополнения',t.admin_add||0],['Ручные изменения (нетто)',t.admin_set||0],['Тестовые пополнения',t.topup||0],['Возвраты на баланс',t.tariff_cancel||0]];
  root.innerHTML='<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+metrics.map(([k,v])=>`<div class="card" style="padding:12px;margin:0"><small>${k}</small><h3 style="overflow-wrap:anywhere;margin-top:8px">${ncMoney(v)}</h3></div>`).join('')+'</div><div class="card" style="margin-top:12px">Всего: '+d.total+' · Активные по балансу/тарифу: '+d.active+' · Неактивные: '+d.inactive+' · Заблокированы: '+d.blocked+'</div><div class="card"><h3>Динамика операций</h3><div id="nc-analytics-chart"></div></div><div class="card"><h3>Расходы</h3>'+d.expenses.map(x=>`<p>${ncAdminEscape(x.day)} · ${ncAdminEscape(x.label)} — ${ncMoney(x.amount/100)}</p>`).join('')+'</div>';
  const chart=document.getElementById('nc-analytics-chart'), points=d.series.slice(-90), max=Math.max(1,...points.flatMap(x=>[x.payments,x.charges]));
  chart.innerHTML=points.map(x=>`<div style="margin:8px 0"><small>${x.day} · ${ncMoney(x.payments)} / ${ncMoney(x.charges)}</small><div style="height:5px;background:#34c759;width:${100*x.payments/max}%"></div><div style="height:5px;background:#007aff;width:${100*x.charges/max}%"></div></div>`).join('')||'Нет операций';
@@ -601,3 +671,76 @@ async function ncTestGroups(button){
   tg.showAlert('NC Alerts: '+(d.alerts?'доставлено':'не доставлено')+'\nNC Backup: '+(d.backups?'доставлено':'не доставлено'));
  }catch(e){tg.showAlert(e.message);}finally{button.disabled=false;}
 }
+
+function ncConfirm(message){
+ return new Promise(resolve=>{if(typeof tg.showConfirm==='function'){try{tg.showConfirm(message,resolve);}catch(e){resolve(window.confirm(message));}}else resolve(window.confirm(message));});
+}
+async function ncPayTopup(){
+ const user=window.currentManageUser;if(!appState.isOwner||!user)return;
+ const amount=Number(document.getElementById('nc-pay-amount').value),reference=document.getElementById('nc-pay-reference').value.trim(),confirmed=document.getElementById('nc-pay-confirmed').checked;
+ if(!Number.isFinite(amount)||amount<=0||amount>1000000||Math.abs(amount*100-Math.round(amount*100))>1e-6||!reference||!confirmed)return tg.showAlert('Введите сумму, номер платежа и подтвердите получение оплаты');
+ const btn=document.getElementById('nc-pay-submit');if(btn.disabled)return;
+ btn.disabled=true;
+ try{
+  if(!await ncConfirm('Зачислить '+amount.toFixed(2)+' ₽ пользователю '+user.username+' как полученную оплату PAY? Это даст право участия в колесе при достаточной сумме.'))return;
+  const d=await ncAdminJson('/api/admin/pay_topup',ncJsonPost({tg_id:user.id,amount,reference,confirmed:true}));
+  user.balance=d.balance;
+  if(window.currentManageUser?.id===user.id){
+    document.getElementById('nc-pay-status').textContent=(d.duplicate?'Этот платёж уже учтён.':'PAY зачислено ✓')+' Баланс '+ncMoney(d.balance);
+    document.getElementById('nc-pay-amount').value='';document.getElementById('nc-pay-reference').value='';document.getElementById('nc-pay-confirmed').checked=false;
+  }
+  await fetchAdminUsers();tg.showAlert(d.duplicate?'Этот платёж уже был зачислен. Повторного списания/зачисления нет.':'PAY пополнение зачислено');
+ }catch(e){tg.showAlert(e.message+'\nЕсли не знаете результат, повторите с тем же номером платежа.');}
+ finally{btn.disabled=false;}
+}
+
+let ncMessageTarget=null,ncMessageRequestId='',ncMessageBusy=false,ncMessageEligible=0,ncMessageReady=false;
+function ncMessageId(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');}
+function ncMessagePreview(){
+ document.getElementById('nc-message-preview-title').textContent='NC VPN · '+(document.getElementById('nc-message-title').value.trim()||'Заголовок');
+ const body=document.getElementById('nc-message-body').value;
+ document.getElementById('nc-message-preview-body').textContent=body||'Текст сообщения';
+ document.getElementById('nc-message-count').textContent=body.length+' / 3000 символов';
+}
+function openNcMessage(target){
+ if(!appState.isOwner||ncMessageBusy)return;
+ ncMessageTarget=target;ncMessageRequestId=ncMessageId();ncMessageEligible=0;ncMessageReady=false;
+ const user=appState.allUsers.find(x=>x.id===target);
+ document.getElementById('nc-message-recipient').textContent=target===null?'Всем пользователям (кроме заблокированных в NC)':'Получатель: '+(user?.username||target);
+ document.getElementById('nc-message-title').value='';document.getElementById('nc-message-body').value='';document.getElementById('nc-message-feedback').textContent='';
+ document.getElementById('nc-message-send').disabled=target===null;ncMessagePreview();document.getElementById('nc-message-modal').classList.add('open');loadNcMessages();
+}
+function closeNcMessage(){if(!ncMessageBusy)document.getElementById('nc-message-modal').classList.remove('open');}
+async function loadNcMessages(){
+ if(!appState.isOwner)return;
+ const list=document.getElementById('nc-message-jobs');
+ try{
+  const d=await ncAdminJson('/api/admin/messages');ncMessageReady=true;ncMessageEligible=d.eligible;
+  if(ncMessageTarget===null){document.getElementById('nc-message-recipient').textContent='Всем незаблокированным: '+d.eligible+' получателей';if(!ncMessageBusy)document.getElementById('nc-message-send').disabled=!d.eligible;}
+  list.replaceChildren();
+  if(!d.jobs.length){list.textContent='Пока сообщений нет';return;}
+  for(const job of d.jobs){
+    const row=document.createElement('div');row.className='nc-message-job';
+    const title=document.createElement('strong');title.textContent=job.title;
+    const meta=document.createElement('small');meta.textContent=(job.target===null?'Всем':'ID '+job.target)+' · '+job.created+' UTC';
+    const stat=document.createElement('small');stat.textContent='Отправлено: '+job.sent+'/'+job.total+' · В очереди: '+job.pending+' · Ошибок: '+job.failed+' · Не подтверждено: '+job.unknown+' · Отменено: '+job.cancelled;
+    row.append(title,meta,stat);
+    if(job.pending){const cancel=document.createElement('button');cancel.className='btn nc-upgrade-secondary';cancel.style.marginTop='5px';cancel.textContent='Отменить оставшиеся';cancel.onclick=async()=>{if(!await ncConfirm('Отменить неотправленные сообщения? Уже отправленные не удалятся.'))return;cancel.disabled=true;try{await ncAdminJson('/api/admin/messages/'+encodeURIComponent(job.id)+'/cancel',{method:'POST'});await loadNcMessages();}catch(e){tg.showAlert(e.message);cancel.disabled=false;}};row.append(cancel);}
+    list.append(row);
+  }
+ }catch(e){list.textContent='Не удалось загрузить отправки';}
+}
+async function sendNcMessage(){
+ if(!appState.isOwner||ncMessageBusy||(ncMessageTarget===null&&!ncMessageReady))return;
+ const title=document.getElementById('nc-message-title').value.trim(),body=document.getElementById('nc-message-body').value.trim();
+ if(!title||!body||title.length>100||body.length>3000)return tg.showAlert('Введите заголовок и текст');
+ const target=ncMessageTarget,btn=document.getElementById('nc-message-send');ncMessageBusy=true;btn.disabled=true;
+ try{
+  if(!await ncConfirm(target===null?'Отправить сообщение всем '+ncMessageEligible+' незаблокированным пользователям?':'Отправить сообщение выбранному пользователю?'))return;
+  const d=await ncAdminJson('/api/admin/messages',ncJsonPost({title,body,target_id:target,request_id:ncMessageRequestId,confirmed:true}));
+  document.getElementById('nc-message-feedback').textContent=d.duplicate?'Отправка уже была создана.':'Сообщение поставлено в очередь. Следите за результатами ниже.';
+  document.getElementById('nc-message-title').value='';document.getElementById('nc-message-body').value='';ncMessageRequestId=ncMessageId();ncMessagePreview();await loadNcMessages();
+ }catch(e){document.getElementById('nc-message-feedback').textContent=e.message+'\nЕсли статус неизвестен, повторите с тем же текстом.';}
+ finally{ncMessageBusy=false;btn.disabled=false;}
+}
+setInterval(()=>{if(appState.isOwner&&document.getElementById('nc-message-modal')?.classList.contains('open'))loadNcMessages();},5000);
