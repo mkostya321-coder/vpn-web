@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
+
     <style id="nc-core-style">
 :root {
     --bg: #0f0f0f; --card-bg: rgba(28, 28, 30, 0.85); --text: #ffffff; --text-muted: #8e8e93;
@@ -184,6 +184,62 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
 .nc-health-note{font-size:12px;line-height:1.55;color:var(--text-muted);}
 .nc-health-issue{padding:8px 0;border-bottom:1px solid #ffffff14;color:#ffbd80;overflow-wrap:anywhere;}
 
+
+/* NC — touch editor, PAY and notification composer */
+#admin-wheel-list{display:grid;gap:7px;position:relative;}
+#admin-wheel-list .wheel-item-row{display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:60px;margin:0;padding:7px 10px 7px 6px;border:1px solid #43556d;border-left:4px solid var(--sector);border-radius:11px;background:linear-gradient(120deg,#263447,#161e29);cursor:default;user-select:none;}
+.nc-sector-delete,.nc-sector-handle{flex:0 0 38px;width:38px;height:40px;border-radius:8px;border:1px solid #51637b;background:#141d2a;color:#cddced;font-size:19px;display:grid;place-items:center;}
+.nc-sector-delete{color:#ff858a;border-color:#794953;}
+.nc-sector-handle{touch-action:none;cursor:grab;}
+.nc-sector-handle:active{cursor:grabbing;}
+.nc-sector-handle i{display:block;width:17px;height:12px;background:repeating-linear-gradient(to bottom,#c5d5e8 0 2px,transparent 2px 5px);}
+.nc-sector-desc{min-width:0;flex:1;overflow-wrap:anywhere;line-height:1.35;}
+.nc-sector-desc small{display:block;color:#9eb3ce;margin-top:3px;font-size:12px;}
+.nc-sector-swatch{flex:0 0 13px;width:13px;height:13px;border-radius:50%;background:var(--sector);border:1px solid #ffffff55;}
+#admin-wheel-list .nc-sector-placeholder{opacity:.27;border-style:dashed;}
+.wheel-item-row.nc-sector-floating{position:fixed!important;z-index:5000!important;pointer-events:none;display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:60px;margin:0!important;padding:7px 10px 7px 6px;border:1px solid #9dc9ff;border-left:4px solid var(--sector);border-radius:11px;background:linear-gradient(120deg,#304b6a,#172637);color:white;box-shadow:0 10px 28px #000b;user-select:none;transform:none!important;}
+.nc-sector-form{margin:14px 0;padding:12px;border:1px solid #43556d;border-radius:12px;background:#131c28;}
+.nc-sector-form summary{cursor:pointer;font-weight:700;color:#c8e3ff;padding:3px 0;}
+.nc-sector-form[open] summary{margin-bottom:13px;}
+.nc-sector-fields{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:8px;align-items:center;}
+.nc-sector-fields input{margin-bottom:10px;}
+.nc-owner-actions{display:grid;gap:9px;margin:0 0 16px;}
+.nc-owner-actions .btn{min-height:42px;}
+.nc-pay-box{margin-bottom:15px;padding:12px;border:1px solid #367597;background:#102d3a;border-radius:12px;}
+.nc-pay-box summary{cursor:pointer;font-weight:800;color:#a6e5ff;}
+.nc-pay-box[open] summary{margin-bottom:12px;}
+.nc-pay-box small,.nc-message-modal small{color:#a7bacd;line-height:1.5;}
+.nc-pay-check{display:flex;align-items:center;gap:8px;margin:5px 0 12px;font-size:13px;}
+.nc-pay-check input{width:auto;margin:0;}
+#user-manage-modal .modal-content,#nc-message-modal .modal-content{max-height:calc(100dvh - 40px);overflow-y:auto;overscroll-behavior:contain;}
+#nc-message-modal{z-index:2200;}
+.nc-message-preview{margin:12px 0;padding:14px;background:#101c29;border:1px solid #466480;border-radius:15px;text-align:left;overflow-wrap:anywhere;}
+.nc-message-preview p{white-space:pre-wrap;line-height:1.5;margin-top:7px;color:#dce7f3;}
+.nc-message-job{padding:10px 0;border-bottom:1px solid #46576c;text-align:left;overflow-wrap:anywhere;}
+.nc-message-job small{display:block;margin:4px 0;}
+.nc-upgrade-panel{background:radial-gradient(ellipse at 50% 40%,#203b56,#101a29 65%,#0b111c);border:1px solid #63809e;box-shadow:0 18px 70px #000c,inset 0 0 30px #6aaaff12;overflow:hidden;}
+.nc-upgrade-panel h2,.nc-upgrade-panel h3{font-size:23px;letter-spacing:-.03em;color:#e9f4ff;margin:0 0 7px;}
+.nc-upgrade-summary{font-variant-numeric:tabular-nums;display:flex;align-items:center;justify-content:center;gap:14px;margin:15px 0 5px;}
+.nc-upgrade-summary span{font-size:12px;color:#a4b7ce;display:block;}
+.nc-upgrade-summary strong{font-size:22px;display:block;color:#e9f4ff;}
+.nc-upgrade-summary .nc-upgrade-target strong{color:#83e5ff;}
+.nc-upgrade-summary .nc-upgrade-arrow{font-size:23px;color:#83a6c8;}
+.nc-upgrade-risk{font-size:12px;line-height:1.5;color:#c0ccda;margin:12px 0;}
+.nc-upgrade-actions{display:grid;gap:9px;}
+.nc-upgrade-actions .btn{min-height:44px;}
+.nc-upgrade-secondary{background:#26374c;border:1px solid #526b87;color:#e5f0ff;}
+#gamble-game-modal .upgrade-wheel-wrapper{--upgrade-size:clamp(168px,62vw,232px);width:var(--upgrade-size);height:var(--upgrade-size);margin:24px auto 16px;position:relative;}
+#gamble-game-modal .upgrade-wheel-bg{border:6px solid transparent;background:conic-gradient(from 0deg,#2079b7 0deg,#265da2 90deg,#164474 179deg,#793d50 180deg,#9d5262 270deg,#563144 359deg) padding-box,conic-gradient(#eff7ff,#6a88aa,#e0f0ff,#486481,#e6f4ff) border-box;box-shadow:0 0 0 2px #405d80,0 0 27px #6facf74c,inset 0 0 28px #040b14a0;border-radius:50%;overflow:hidden;}
+.nc-upgrade-track{position:absolute;inset:10px;border-radius:50%;border:1px solid #dfeeff5c;box-shadow:inset 0 0 0 2px #ffffff13;pointer-events:none;}
+.nc-upgrade-track::after{content:"";position:absolute;inset:-1px;border-radius:50%;background:repeating-conic-gradient(from 0deg,#dceaffb0 0deg 1deg,transparent 1deg 15deg);mask:radial-gradient(transparent 65%,black 66%);opacity:.55;}
+.nc-upgrade-win,.nc-upgrade-lose{position:absolute;top:50%;transform:translateY(-50%);font-size:12px;letter-spacing:.08em;font-weight:800;color:#fff;text-shadow:0 2px 8px #000;}
+.nc-upgrade-win{right:11%;}.nc-upgrade-lose{left:10%;}
+.nc-upgrade-win small,.nc-upgrade-lose small{display:block;font-size:10px;font-weight:500;letter-spacing:0;}
+.nc-upgrade-hub{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:35%;aspect-ratio:1;border:3px solid #bfd4e8;border-radius:50%;display:grid;place-content:center;background:radial-gradient(circle at 30% 20%,#475b70,#141e2e 59%);box-shadow:0 0 0 2px #4c6780,0 0 18px #0008;color:#f0f8ff;font-size:22px;font-weight:900;z-index:4;}
+#gamble-game-modal .upgrade-needle{width:26px;height:38px;top:-11px;left:50%;transform-origin:50% calc(var(--upgrade-size)/2 + 11px);background:linear-gradient(100deg,#d6f4ff,#71a6d9,#eefaff);clip-path:polygon(5% 0,95% 0,80% 47%,50% 100%,20% 47%);filter:drop-shadow(0 3px 6px #000a);font-size:0;z-index:10;}
+#gamble-game-modal .nc-upgrade-panel[data-result="win"] .nc-upgrade-hub{border-color:#9dead8;color:#a5ffe9;}
+#gamble-game-modal .nc-upgrade-panel[data-result="lose"] .nc-upgrade-hub{border-color:#f0a3ab;color:#ffd9df;}
+
 </style>
     <title>NC VPN</title>
 <style>.nc-legal{box-sizing:border-box;width:min(94vw,620px);max-height:85dvh;overflow:auto;background:var(--bg,#171b24);color:var(--text,#fff);border:1px solid var(--border,#444);border-radius:18px;padding:22px;margin:auto}.nc-legal::backdrop{background:#000b}.nc-legal h3{margin:20px 0 8px}.nc-legal p{line-height:1.55;margin:8px 0}.nc-legal-brand{letter-spacing:2px;color:var(--accent,#8ba9ff);font-size:12px}.nc-legal-buttons{display:grid;gap:8px;margin:64px auto 16px;max-width:420px} .main-content{flex:0 0 auto;padding-bottom:8px}.footer{margin-top:0}.nc-legal-buttons{margin-bottom:4px}.nc-benefit-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0}.nc-benefit-grid div{background:#242b35;border:1px solid #465565;border-radius:12px;padding:12px;font-size:13px}</style></head>
@@ -196,27 +252,33 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
 </div>
 
 <div class="modal" id="gamble-modal">
-    <div class="modal-content">
-        <h2 style="color: var(--promo); margin-bottom: 10px;">Хотите улучшить выигрыш?</h2>
-        <p style="margin-bottom: 20px;">Ваш приз: <b id="win-amount" style="color: var(--success); font-size: 20px;">0 ₽</b></p>
-        <button class="btn btn-success" style="margin-bottom: 10px;" onclick="startGamble()">Улучшить (x2)</button>
-        <button class="btn btn-danger" onclick="claimWin()">Забрать деньги</button>
+    <div class="modal-content nc-upgrade-panel">
+        <h2>Приз получен</h2>
+        <div class="nc-upgrade-summary"><div><span>Текущий выигрыш</span><strong id="win-amount">0 ₽</strong></div><div class="nc-upgrade-arrow">→</div><div class="nc-upgrade-target"><span>При успешном ×2</span><strong id="nc-upgrade-next">0 ₽</strong></div></div>
+        <p class="nc-upgrade-risk" id="nc-upgrade-risk">Шанс удвоения 50%. При неудаче этот выигрыш теряется.</p>
+        <div class="nc-upgrade-actions">
+            <button class="btn nc-upgrade-secondary" id="nc-upgrade-start" onclick="startGamble()">Апгрейд ×2</button>
+            <button class="btn btn-success" onclick="claimWin()">Забрать выигрыш</button>
+        </div>
     </div>
 </div>
 
 <div class="modal" id="gamble-game-modal">
-    <div class="modal-content">
-        <h3 style="margin-bottom: 5px;" id="upgrade-title">Апгрейд x2</h3>
-        <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px;">Попади в красную зону!</p>
+    <div class="modal-content nc-upgrade-panel" id="nc-upgrade-panel">
+        <h3 id="upgrade-title">Апгрейд ×2</h3>
+        <div class="nc-upgrade-summary"><div><span>Ваш приз</span><strong id="nc-gamble-amount">0 ₽</strong></div><div class="nc-upgrade-arrow">→</div><div class="nc-upgrade-target"><span>При выигрыше</span><strong id="nc-gamble-target">0 ₽</strong></div></div>
         <div class="upgrade-wheel-wrapper">
-            <div class="upgrade-wheel-bg"></div>
-            <div class="upgrade-needle" id="gamble-needle">▼</div>
-            <div class="label-100">100%</div>
-            <div class="label-50-left">50%</div>
-            <div class="label-50-right">50%</div>
-            <div class="label-0">0%</div>
+            <div class="upgrade-wheel-bg"></div><div class="nc-upgrade-track"></div>
+            <div class="nc-upgrade-win">×2<small>50%</small></div>
+            <div class="nc-upgrade-lose">LOSE<small>50%</small></div>
+            <div class="nc-upgrade-hub">NC</div>
+            <div class="upgrade-needle" id="gamble-needle" aria-hidden="true"></div>
         </div>
-        <button class="btn" id="gamble-spin-btn" style="margin-top: 20px;" onclick="runGamble()">Крутить</button>
+        <p class="nc-upgrade-risk" id="nc-gamble-status">При неудаче приз теряется. Баланс не списывается.</p>
+        <div class="nc-upgrade-actions">
+            <button class="btn" id="gamble-spin-btn" onclick="runGamble()">Начать апгрейд</button>
+            <button class="btn nc-upgrade-secondary" id="nc-gamble-back" onclick="ncGambleBack()">Назад</button>
+        </div>
     </div>
 </div>
 
@@ -232,6 +294,18 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
             <button class="btn btn-success" style="width: auto;" onclick="adminAddBal()">+</button>
         </div>
         
+        <div id="nc-user-owner-actions" style="display:none">
+            <details class="nc-pay-box" id="nc-pay-details">
+                <summary>＋ Пополнение PAY</summary>
+                <small>Зачислить уже полученный платёж. Учитывается для доступа к колесу.</small>
+                <input id="nc-pay-amount" type="number" inputmode="decimal" min="0.01" max="1000000" step="0.01" placeholder="Сумма ₽" style="margin-top:10px">
+                <input id="nc-pay-reference" type="text" maxlength="150" placeholder="Уникальный номер платежа / чека">
+                <label class="nc-pay-check"><input id="nc-pay-confirmed" type="checkbox"> Оплата действительно получена</label>
+                <button class="btn btn-success" id="nc-pay-submit" onclick="ncPayTopup()">Зачислить PAY</button>
+                <small id="nc-pay-status" style="display:block;margin-top:8px"></small>
+            </details>
+            <button class="btn nc-upgrade-secondary" style="margin-bottom:15px" onclick="openNcMessage(window.currentManageUser.id)">Написать пользователю</button>
+        </div>
         <label style="font-size: 12px; color: var(--text-muted);">Изменить баланс (установить):</label>
         <div style="display: flex; gap: 10px; margin-bottom: 15px;">
             <input type="number" id="set-balance-input" placeholder="Новый баланс" style="margin-bottom: 0;">
@@ -254,6 +328,22 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
 
         <label style="font-size: 12px; color: var(--text-muted);">Активные промокоды юзера:</label>
         <div id="user-promos-in-modal" style="font-size: 13px;"></div>
+    </div>
+</div>
+
+<div class="modal" id="nc-message-modal">
+    <div class="modal-content nc-message-modal">
+        <div class="modal-close" onclick="closeNcMessage()">✕</div>
+        <h3 style="margin-bottom:8px">Сообщение NC VPN</h3>
+        <p id="nc-message-recipient" style="color:#a7d7ff;margin:0 0 15px;overflow-wrap:anywhere"></p>
+        <input id="nc-message-title" maxlength="100" placeholder="Заголовок" oninput="ncMessagePreview()">
+        <textarea id="nc-message-body" maxlength="3000" rows="5" placeholder="Текст сообщения…" oninput="ncMessagePreview()"></textarea>
+        <div class="nc-message-preview"><small>Предпросмотр Telegram</small><p><strong id="nc-message-preview-title">NC VPN</strong></p><p id="nc-message-preview-body"></p></div>
+        <small id="nc-message-count"></small>
+        <button class="btn" id="nc-message-send" style="margin:12px 0" onclick="sendNcMessage()">Отправить</button>
+        <p id="nc-message-feedback" style="color:#b4d9f9;margin:6px 0;white-space:pre-line"></p>
+        <h4 style="margin:13px 0 4px">Последние отправки</h4>
+        <div id="nc-message-jobs"></div>
     </div>
 </div>
 
@@ -454,7 +544,7 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
     <div id="view-admin-users" style="display: none;">
         <div class="card">
             <h3 style="margin-bottom:15px; color:var(--promo);">Пользователи</h3>
-            <input type="text" id="admin-search-user" placeholder="Поиск по @username..." oninput="renderAdminUsers()">
+            <button id="nc-message-all" class="btn nc-upgrade-secondary" style="display:none;margin-bottom:12px" onclick="openNcMessage(null)">📨 Сообщение всем пользователям</button><input type="text" id="admin-search-user" placeholder="Поиск по @username..." oninput="renderAdminUsers()">
             <div id="admin-users-list">Загрузка...</div>
         </div>
     </div>
@@ -479,18 +569,23 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
             <button class="btn btn-danger" style="margin-bottom:10px;" onclick="toggleWheelVisibility()" id="wheel-toggle-btn">Отключить колесо</button>
             <button class="btn" style="margin-bottom:15px;" onclick="resetAllCooldownsAdmin()">Сбросить кулдаун ВСЕМ</button>
             
-            <h4 style="margin-bottom:10px;">Сектора:</h4>
-            <div id="admin-wheel-list" style="margin-bottom:20px;"></div>
-            
-            <h4 style="margin-bottom:10px;">Добавить сектор:</h4>
-            <input type="text" id="new-wheel-label" placeholder="Текст">
-            <select id="new-wheel-type" onchange="toggleWheelValueInput()">
-                <option value="topup">Пополнение баланса</option>
-                <option value="other">Другое (заявка)</option>
-            </select>
-            <input type="number" id="new-wheel-value" placeholder="Сумма">
-            <input type="color" id="new-wheel-color" style="height:50px; padding:5px;">
-            <button class="btn btn-success" onclick="addWheelItem()">Добавить</button>
+            <details class="nc-sector-form" id="nc-sector-add">
+                <summary>＋ Добавить сектор</summary>
+                <input type="text" id="new-wheel-label" maxlength="80" placeholder="Название">
+                <select id="new-wheel-type" onchange="toggleWheelValueInput()">
+                    <option value="topup">Пополнение баланса</option>
+                    <option value="other">Другое (заявка)</option>
+                </select>
+                <div class="nc-sector-fields">
+                    <input type="number" id="new-wheel-value" min="0" max="1000000" step="1" placeholder="Сумма ₽">
+                    <input type="color" id="new-wheel-color" value="#3674ac" aria-label="Цвет сектора" style="height:45px;padding:4px;">
+                </div>
+                <button class="btn btn-success" id="nc-sector-add-button" onclick="addWheelItem()">Добавить</button>
+            </details>
+            <h4 style="margin-bottom:8px;">Сектора <span id="nc-sector-count" style="color:var(--text-muted);font-size:12px"></span></h4>
+            <p class="nc-health-note" style="margin-bottom:9px">Зажмите полоски слева и переместите сектор. Порядок сохранится после отпускания.</p>
+            <p id="nc-sector-status" class="nc-health-note" style="margin-bottom:8px" aria-live="polite"></p>
+            <div id="admin-wheel-list" style="margin-bottom:12px;"></div>
         </div>
     </div>
 
@@ -536,11 +631,11 @@ body::after { content:''; position:fixed; inset:0; z-index:90; pointer-events:no
     Бот для заработка - <a href="https://t.me/ncjobbot" target="_blank">@ncjobbot</a>
 </div>
 
-<script src="/static/js/state.js?v=nc-monitor-1"></script>
-<script src="/static/js/user.js?v=nc-admin-security-8"></script>
-<script src="/static/js/wheel.js?v=nc-18-5-1"></script>
-<script src="/static/js/admin.js?v=nc-18-5-1"></script>
-<script src="/static/js/main.js?v=50"></script>
+<script src="/static/js/state.js?v=nc-19-1"></script>
+<script src="/static/js/user.js?v=nc-admin-security-6"></script>
+<script src="/static/js/wheel.js?v=nc-19-1"></script>
+<script src="/static/js/admin.js?v=nc-19-1"></script>
+<script src="/static/js/main.js?v=51"></script>
 <dialog id="legal-terms" class="nc-legal"><div class="nc-legal-brand">NEW CHAPTER / NC VPN</div><h2>Пользовательское соглашение</h2><p>Проект редакции · 11.12.2026</p><h3>1. Общие положения</h3><p>NC VPN (NEW CHAPTER) предоставляет доступ к VPN через Telegram Mini App. Исполнитель: New Chapter Company. Условия применяются при заключении договора на оказание услуг.</p><h3>2. Услуги и тарифы</h3><p>Доступ предоставляется на условиях выбранного ежедневного или фиксированного тарифа. Цена, срок и число устройств отображаются до покупки. Ежедневный тариф предусматривает списание с внутреннего баланса. При недостатке средств или окончании оплаченного срока доступ может быть прекращён.</p><h3>3. Оплата и возвраты</h3><p>Пополнение баланса и покупка тарифа являются отдельными операциями. После подключения Platega оплата будет проводиться через платёжного партнёра. При отмене фиксированного тарифа приложение рассчитывает возврат на внутренний баланс. Для возврата денежных средств, ошибочных списаний или непредоставленных услуг обращайтесь в поддержку. Обязательные права потребителя сохраняются.</p><h3>4. Правила использования</h3><p>Запрещены противоправные действия, вредоносная активность, несанкционированный доступ к чужим системам и злоупотребление инфраструктурой. Пользователь обязан защищать ссылку подписки и соблюдать ограничения тарифа.</p><h3>5. Доступность и ответственность</h3><p>Возможны технические перерывы и ограничения сторонних сетей. VPN не гарантирует абсолютную анонимность или доступность всех ресурсов. Ответственность определяется применимым законодательством.</p><h3>6. Ограничение доступа</h3><p>Доступ может быть ограничен при нарушении условий, угрозе безопасности или законном требовании. Вопросы оплаченного остатка рассматриваются согласно договору и законодательству.</p><h3>7. Изменения и поддержка</h3><p>Актуальная редакция публикуется в приложении. Существенные изменения доводятся до пользователей в предусмотренном законом порядке. Поддержка доступна в разделе «Поддержка». Контакт исполнителя: https://newchaptersupport.art.</p><button class="btn" onclick="this.closest('dialog').close()">Закрыть</button></dialog>
 <dialog id="legal-privacy" class="nc-legal"><div class="nc-legal-brand">NEW CHAPTER / NC VPN</div><h2>Политика конфиденциальности</h2><p>Проект редакции · 11.12.2026</p><h3>1. Оператор данных</h3><p>Оператор NC VPN: New Chapter Company. Политика описывает обработку данных при использовании сервиса.</p><h3>2. Какие данные обрабатываются</h3><p>Числовой Telegram ID, имя пользователя, отображаемое имя, баланс, тарифы, история операций, промокоды, обращения в поддержку и данные подписки. Инфраструктура может обрабатывать IP-адреса, технические журналы и сведения об устройствах. Точный состав журналов и сроки их хранения: [указать после проверки настроек].</p><h3>3. Цели и основания</h3><p>Данные используются для идентификации, исполнения договора, предоставления доступа, расчётов, поддержки, безопасности и исполнения требований закона. Правовые основания определяются применимым законодательством; согласие запрашивается отдельно, когда необходимо.</p><h3>4. Платежи и получатели</h3><p>После подключения Platega платёжному партнёру будет передаваться сумма, идентификатор операции и постоянный идентификатор покупателя в формате Telegram ID@telegram.org. Для работы сервиса могут привлекаться Telegram, хостинг Amvera и поставщики VPN-инфраструктуры. Условия трансграничной передачи: [указать страны и основания].</p><h3>5. Хранение и безопасность</h3><p>Данные хранятся в течение срока, необходимого для оказания услуг и выполнения обязательных требований. Конкретные сроки по категориям: 30 дней после каждой оплаты. Применяются меры контроля доступа и защиты данных; абсолютная безопасность не гарантируется.</p><h3>6. Права пользователя</h3><p>Пользователь может обращаться за доступом к данным, исправлением, удалением и реализацией иных прав, предусмотренных применимым законодательством. Контакт: https://newchaptersupport.art. При наличии соответствующего права можно обратиться в надзорный орган.</p><h3>7. Изменения</h3><p>Актуальная редакция доступна в приложении. О существенных изменениях сообщается в порядке, предусмотренном законом.</p><button class="btn" onclick="this.closest('dialog').close()">Закрыть</button></dialog><dialog id="nc-benefits" class="nc-legal"><div id="nc-sub-slogan" class="nc-legal-brand"></div><h2 id="nc-sub-title">Преимущества подписки</h2><svg viewBox="0 0 300 130" width="100%" aria-label="Схема VPN-сервера"><g fill="#253b4c" stroke="#80c9df"><rect x="95" y="10" width="110" height="32" rx="7"/><rect x="95" y="48" width="110" height="32" rx="7"/><rect x="95" y="86" width="110" height="32" rx="7"/></g><g fill="#69e6ac"><circle cx="110" cy="26" r="4"/><circle cx="110" cy="64" r="4"/><circle cx="110" cy="102" r="4"/></g><g stroke="#80c9df" fill="none" stroke-dasharray="4 4"><path d="M95 64H45V25H15M45 64V105H15M205 64H255V25H285M255 64V105H285"/></g></svg><div id="nc-sub-public"></div><button class="btn" onclick="this.closest('dialog').close()">Понятно</button></dialog></body>
 </html>
