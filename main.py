@@ -115,6 +115,13 @@ async def lifespan(app: FastAPI):
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_admin_audit (id INTEGER PRIMARY KEY, actor INTEGER NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_backup_delivery (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0, last_sent TEXT, error TEXT)"))
         await db.execute(text("INSERT OR IGNORE INTO nc_backup_delivery(id) VALUES (1)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_pay_manual (reference TEXT PRIMARY KEY, target INTEGER NOT NULL, cents INTEGER NOT NULL, actor INTEGER NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_messages (id TEXT PRIMARY KEY, target INTEGER, title TEXT NOT NULL, body TEXT NOT NULL, actor INTEGER NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP, retry_at INTEGER NOT NULL DEFAULT 0)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_message_targets (job TEXT NOT NULL, uid INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued', error TEXT, PRIMARY KEY(job,uid))"))
+        await db.execute(text("CREATE INDEX IF NOT EXISTS nc_message_state_idx ON nc_message_targets(job,state)"))
+        # A previous process may have sent a message just before exiting; do not resend it blindly.
+        await db.execute(text("UPDATE nc_message_targets SET state='unknown',error='Прервано перезапуском' WHERE state='sending'"))
+
         await db.commit()
     async with async_session() as db:
         for devices, price in VPN_PRICES.items():
@@ -128,6 +135,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(nc_backup_scheduled, "cron", hour="0,6,12,18", minute=0, max_instances=1, coalesce=True)
     scheduler.add_job(nc_backup_startup, "date", run_date=datetime.now(timezone.utc)+timedelta(seconds=10))
     scheduler.add_job(nc_monitor_check, "interval", seconds=60, max_instances=1, coalesce=True, next_run_time=datetime.now(timezone.utc)+timedelta(seconds=5))
+    scheduler.add_job(nc_message_worker, "interval", seconds=3, max_instances=1, coalesce=True)
     scheduler.start()
     yield
     scheduler.shutdown()
@@ -405,7 +413,7 @@ async def protect_api(request: Request, call_next):
         request.state.admin = admin
         request.state.permissions = permissions
         method = request.method
-        owner_only = path.startswith("/api/admin/backup") or path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
+        owner_only = path.startswith(("/api/admin/backup", "/api/admin/messages")) or path == "/api/admin/pay_topup" or path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
         privileged = (path.startswith("/api/admin/") and path not in ("/api/admin/login", "/api/admin/logout", "/api/admin/me")) or path == "/api/users/all" or (method != "GET" and (path.startswith("/api/tariffs") or path.startswith("/api/wheel_items")))
         if (owner_only and not owner) or (privileged and not admin):
             raise HTTPException(403, "Access denied")
@@ -658,10 +666,10 @@ async def wheel_pending(db, uid):
     return dict(row) if row else None
 
 async def wheel_paid_total(db, uid):
-    # Only verified payment integration may create payment_confirmed entries.
+    # Provider payments and owner-confirmed external PAY payments are separate ledger types.
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)
     total = await db.scalar(select(func.sum(Transaction.amount)).where(
-        Transaction.user_id == uid, Transaction.type == "payment_confirmed",
+        Transaction.user_id == uid, Transaction.type.in_(("payment_confirmed", "payment_manual")),
         Transaction.amount > 0, Transaction.created_at >= cutoff))
     return round(float(total or 0), 2)
 
@@ -740,24 +748,33 @@ async def settle_wheel(data: GambleRequest, request: Request, db: AsyncSession =
 
 @app.get("/api/wheel_items")
 async def get_wheel_items(db: AsyncSession = Depends(get_db)):
-    res = await db.execute(select(WheelItem).order_by(WheelItem.order))
+    res = await db.execute(select(WheelItem).order_by(WheelItem.order,WheelItem.id))
     return {"ok": True, "items": res.scalars().all()}
 
 @app.post("/api/wheel_items")
 async def add_wheel_item(data: WheelItemCreate, db: AsyncSession = Depends(get_db)):
-    res = await db.execute(select(WheelItem))
-    db.add(WheelItem(label=data.label, color=data.color, value=data.value, order=len(res.scalars().all()), prize_type=data.prize_type))
+    if not 1<=len(data.label.strip())<=80 or not re.fullmatch(r"#[0-9a-fA-F]{6}", data.color) or not 0<=data.value<=1000000 or data.prize_type not in ("topup","other"):
+        raise HTTPException(400,"Некорректный сектор")
+    await db.execute(text("BEGIN IMMEDIATE"))
+    last=await db.scalar(select(func.max(WheelItem.order)))
+    db.add(WheelItem(label=data.label.strip(),color=data.color,value=0 if data.prize_type=="other" else data.value,order=(last if last is not None else -1)+1,prize_type=data.prize_type))
     await db.commit()
     return {"ok": True}
 
 @app.delete("/api/wheel_items/{id}")
 async def delete_wheel_item(id: int, db: AsyncSession = Depends(get_db)):
-    await db.execute(delete(WheelItem).where(WheelItem.id == id))
+    await db.execute(text("BEGIN IMMEDIATE"))
+    r=await db.execute(delete(WheelItem).where(WheelItem.id == id))
+    if not r.rowcount: raise HTTPException(404,"Сектор уже удалён")
     await db.commit()
     return {"ok": True}
 
 @app.post("/api/wheel_items/order")
 async def update_wheel_order(data: WheelOrderUpdate, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("BEGIN IMMEDIATE"))
+    current=set((await db.execute(select(WheelItem.id))).scalars().all())
+    if len(data.items)!=len(current) or set(data.items)!=current:
+        raise HTTPException(409,"Список секторов изменился. Обновите список.")
     for idx, item_id in enumerate(data.items):
         await db.execute(update(WheelItem).where(WheelItem.id == item_id).values(order=idx))
     await db.commit()
@@ -1240,7 +1257,7 @@ async def analytics(period: str = "30", full: bool = False, db: AsyncSession = D
         if day > today or (start and day < start): continue
         totals[kind] = totals.get(kind, 0) + amount
         point = series.setdefault(day.isoformat(), {"payments":0,"charges":0})
-        if kind == "payment_confirmed" and amount > 0: point["payments"] += amount
+        if kind in ("payment_confirmed","payment_manual") and amount > 0: point["payments"] += amount
         if kind == "daily_charge": point["charges"] -= amount
     expenses = (await db.execute(text("SELECT id, amount, label, day FROM nc_expenses ORDER BY day DESC,id DESC"))).mappings().all()
     expenses = [dict(x) for x in expenses if x["day"] <= today.isoformat() and (not start or x["day"] >= start.isoformat())]
@@ -1604,3 +1621,134 @@ async def nc_update_public_status(node, snap):
             maintenance=int(candidate=="failed")
         await db.execute(text("INSERT INTO nc_health_public VALUES (:n,:c,:k,:m) ON CONFLICT(node) DO UPDATE SET candidate=excluded.candidate,count=excluded.count,maintenance=excluded.maintenance"),{"n":node,"c":candidate,"k":count,"m":maintenance})
         await db.commit()
+
+# Owner-only accounting entry for a payment verified outside the app.
+# Never created by the public payment endpoint. Unique receipt protects against retries.
+class NcPayTopup(BaseModel):
+    tg_id: int
+    amount: float
+    reference: str
+    confirmed: bool
+
+@app.post("/api/admin/pay_topup")
+async def nc_pay_topup(data: NcPayTopup, request: Request, db: AsyncSession = Depends(get_db)):
+    actor=request.state.identity["id"]
+    if not is_owner(actor): raise HTTPException(403,"Только владелец")
+    from decimal import Decimal
+    if not data.confirmed or not math.isfinite(data.amount) or not 0<data.amount<=1000000:
+        raise HTTPException(400,"Подтвердите получение оплаты и укажите сумму")
+    value=Decimal(str(data.amount))
+    if value*100!=(value*100).to_integral_value():
+        raise HTTPException(400,"Не более двух знаков после запятой")
+    cents=int(value*100)
+    reference=data.reference.strip().casefold()
+    if not 1<=len(reference)<=150 or any(ord(c)<32 for c in reference):
+        raise HTTPException(400,"Введите уникальный номер платежа или чека")
+    await db.execute(text("BEGIN IMMEDIATE"))
+    u=await db.get(User,data.tg_id)
+    if not u: raise HTTPException(404,"Пользователь не найден")
+    old=(await db.execute(text("SELECT target,cents FROM nc_pay_manual WHERE reference=:r"),{"r":reference})).first()
+    if old:
+        if old[0]!=u.id or old[1]!=cents:
+            raise HTTPException(409,"Этот номер платежа уже учтён с другими данными")
+        await db.commit()
+        return {"ok":True,"duplicate":True,"balance":u.balance}
+    u.balance=round(u.balance+cents/100,2)
+    db.add(Transaction(user_id=u.id,amount=cents/100,type="payment_manual"))
+    await db.execute(text("INSERT INTO nc_pay_manual(reference,target,cents,actor) VALUES (:r,:u,:c,:a)"),{"r":reference,"u":u.id,"c":cents,"a":actor})
+    await db.execute(text("INSERT INTO nc_admin_audit(actor,action,details) VALUES (:a,'manual_pay_completed',:d)"),{"a":actor,"d":json.dumps({"tg_id":u.id,"amount":cents/100,"reference":reference},ensure_ascii=False)})
+    await db.commit()
+    return {"ok":True,"duplicate":False,"balance":u.balance}
+
+
+class NcMessageRequest(BaseModel):
+    target_id: int | None = None
+    title: str
+    body: str
+    request_id: str
+    confirmed: bool
+
+@app.get("/api/admin/messages")
+async def nc_message_list(request: Request, db: AsyncSession = Depends(get_db)):
+    if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
+    rows=(await db.execute(text("SELECT m.id,m.title,m.target,m.created,COUNT(t.uid) AS total,SUM(CASE WHEN t.state='sent' THEN 1 ELSE 0 END) AS sent,SUM(CASE WHEN t.state IN ('queued','sending') THEN 1 ELSE 0 END) AS pending,SUM(CASE WHEN t.state='failed' THEN 1 ELSE 0 END) AS failed,SUM(CASE WHEN t.state='unknown' THEN 1 ELSE 0 END) AS unknown,SUM(CASE WHEN t.state='cancelled' THEN 1 ELSE 0 END) AS cancelled FROM nc_messages m LEFT JOIN nc_message_targets t ON m.id=t.job GROUP BY m.id ORDER BY m.created DESC,m.rowid DESC LIMIT 20"))).mappings().all()
+    total=await db.scalar(select(func.count(User.id)).where(User.is_blocked==False))
+    return {"ok":True,"eligible":total or 0,"jobs":[dict(r) for r in rows]}
+
+@app.post("/api/admin/messages")
+async def nc_message_create(data: NcMessageRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
+    title=data.title.strip(); body=data.body.strip()
+    if not data.confirmed or not 1<=len(title)<=100 or not 1<=len(body)<=3000 or not re.fullmatch(r"[a-f0-9]{32}",data.request_id):
+        raise HTTPException(400,"Введите заголовок, текст и подтвердите отправку")
+    if not os.getenv("BOT_TOKEN"): raise HTTPException(503,"BOT_TOKEN не настроен")
+    await db.execute(text("BEGIN IMMEDIATE"))
+    old=(await db.execute(text("SELECT target,title,body FROM nc_messages WHERE id=:i"),{"i":data.request_id})).first()
+    if old:
+        if tuple(old)!=(data.target_id,title,body): raise HTTPException(409,"Запрос уже использован для другого сообщения")
+        await db.commit()
+        return {"ok":True,"job":data.request_id,"duplicate":True}
+    active=(await db.execute(text("SELECT 1 FROM nc_message_targets WHERE state IN ('queued','sending') LIMIT 1"))).first()
+    if active: raise HTTPException(409,"Дождитесь окончания предыдущей рассылки или отмените её")
+    if data.target_id is None:
+        ids=(await db.execute(select(User.id).where(User.is_blocked==False))).scalars().all()
+    else:
+        u=await db.get(User,data.target_id)
+        if not u: raise HTTPException(404,"Пользователь не найден")
+        ids=[u.id]
+    if not ids: raise HTTPException(400,"Нет получателей")
+    await db.execute(text("INSERT INTO nc_messages(id,target,title,body,actor) VALUES (:i,:t,:h,:b,:a)"),{"i":data.request_id,"t":data.target_id,"h":title,"b":body,"a":request.state.identity["id"]})
+    await db.execute(text("INSERT INTO nc_message_targets(job,uid) VALUES (:i,:u)"),[{"i":data.request_id,"u":uid} for uid in ids])
+    await db.execute(text("INSERT INTO nc_admin_audit(actor,action,details) VALUES (:a,'message_queued',:d)"),{"a":request.state.identity["id"],"d":json.dumps({"job":data.request_id,"target":data.target_id,"recipients":len(ids)})})
+    await db.commit()
+    return {"ok":True,"job":data.request_id,"total":len(ids)}
+
+@app.post("/api/admin/messages/{job}/cancel")
+async def nc_message_cancel(job: str, request: Request, db: AsyncSession = Depends(get_db)):
+    if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
+    await db.execute(text("BEGIN IMMEDIATE"))
+    result=await db.execute(text("UPDATE nc_message_targets SET state='cancelled' WHERE job=:i AND state='queued'"),{"i":job})
+    await db.commit()
+    return {"ok":True,"cancelled":result.rowcount}
+
+async def nc_send_notice(client,token,uid,title,body):
+    import html
+    payload={"chat_id":uid,"text":"<b>NC VPN · "+html.escape(title)+"</b>\n\n"+html.escape(body),"parse_mode":"HTML","link_preview_options":{"is_disabled":True}}
+    try:
+        async with client.post(f"https://api.telegram.org/bot{token}/sendMessage",json=payload) as r:
+            try: result=await r.json(content_type=None)
+            except Exception: return ("unknown","Неизвестный ответ Telegram",0)
+            if r.status==200 and result.get("ok") is True: return ("sent",None,0)
+            if r.status==429:
+                try: delay=max(1,int(result.get("parameters",{}).get("retry_after",10)))
+                except (TypeError,ValueError): delay=10
+                return ("queued","Telegram rate limit",delay)
+            if 400<=r.status<500: return ("failed",f"Telegram HTTP {r.status}",0)
+            return ("unknown",f"Telegram HTTP {r.status}",0)
+    except Exception:
+        # A timeout may happen after delivery; don't blindly repeat.
+        return ("unknown","Нет подтверждения доставки",0)
+
+async def nc_message_worker():
+    token=os.getenv("BOT_TOKEN")
+    if not token: return
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as client:
+        for _ in range(10):
+            async with async_session() as db:
+                await db.execute(text("BEGIN IMMEDIATE"))
+                row=(await db.execute(text("SELECT m.id,t.uid,m.title,m.body FROM nc_messages m JOIN nc_message_targets t ON t.job=m.id WHERE t.state='queued' AND m.retry_at<=:now ORDER BY m.created,m.rowid,t.uid LIMIT 1"),{"now":int(time.time())})).first()
+                if not row:
+                    await db.commit()
+                    break
+                job,uid,title,body=row
+                await db.execute(text("UPDATE nc_message_targets SET state='sending' WHERE job=:i AND uid=:u"),{"i":job,"u":uid})
+                await db.commit()
+            state,error,delay=await nc_send_notice(client,token,uid,title,body)
+            async with async_session() as db:
+                await db.execute(text("BEGIN IMMEDIATE"))
+                await db.execute(text("UPDATE nc_message_targets SET state=:s,error=:e WHERE job=:i AND uid=:u AND state='sending'"),{"s":state,"e":error,"i":job,"u":uid})
+                if delay:
+                    await db.execute(text("UPDATE nc_messages SET retry_at=:t WHERE id=:i"),{"t":int(time.time())+delay,"i":job})
+                await db.commit()
+            if delay: break
+            await asyncio.sleep(.2)
