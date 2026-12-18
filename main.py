@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import List
+from nc_health import TB, month_key, nonnegative_int, remna_nodes, select_remote, remote_summary, usage_delta, limit_issue
 
 from database import (init_db, get_db, User, Tariff, WheelItem, 
                        PromoCode, UserPromo, Transaction, Admin, async_session)
@@ -86,6 +87,15 @@ async def lifespan(app: FastAPI):
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_history (node INTEGER, stamp INTEGER, cpu REAL, ram REAL, rx REAL, tx REAL, PRIMARY KEY(node,stamp))"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_events (id INTEGER PRIMARY KEY, node INTEGER, stamp INTEGER, state TEXT)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_node_alert (node INTEGER PRIMARY KEY, state TEXT)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_health_config (node INTEGER PRIMARY KEY, rw_ref TEXT NOT NULL DEFAULT '', quota_tb REAL NOT NULL DEFAULT 0, probe_required INTEGER NOT NULL DEFAULT 0)"))
+        config_cols=(await db.execute(text("PRAGMA table_info(nc_health_config)"))).all()
+        if not any(row[1]=="public_name" for row in config_cols):
+            await db.execute(text("ALTER TABLE nc_health_config ADD COLUMN public_name TEXT NOT NULL DEFAULT ''"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_health_public (node INTEGER PRIMARY KEY, candidate TEXT, count INTEGER NOT NULL DEFAULT 0, maintenance INTEGER NOT NULL DEFAULT 0)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_health_usage (node INTEGER PRIMARY KEY, month TEXT NOT NULL, bytes INTEGER NOT NULL, incomplete INTEGER NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_health_probe (node INTEGER, kind TEXT, stamp INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(node,kind))"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_health_alert (node INTEGER PRIMARY KEY, candidate TEXT NOT NULL, count INTEGER NOT NULL, delivered TEXT, sent_at INTEGER NOT NULL DEFAULT 0)"))
+
         inserted = await db.execute(text("INSERT OR IGNORE INTO nc_nodes(id,name,country,flag,ip) VALUES (1,'NC-VPN-01','Германия','🇩🇪','')"))
         if inserted.rowcount:
             await db.execute(text("INSERT INTO nc_node_latest SELECT 1,stamp,payload FROM nc_monitor"))
@@ -117,7 +127,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(sync_vpn_users, 'interval', seconds=60, max_instances=1, coalesce=True)
     scheduler.add_job(nc_backup_scheduled, "cron", hour="0,6,12,18", minute=0, max_instances=1, coalesce=True)
     scheduler.add_job(nc_backup_startup, "date", run_date=datetime.now(timezone.utc)+timedelta(seconds=10))
-    scheduler.add_job(nc_monitor_check, "interval", seconds=60, max_instances=1, coalesce=True)
+    scheduler.add_job(nc_monitor_check, "interval", seconds=60, max_instances=1, coalesce=True, next_run_time=datetime.now(timezone.utc)+timedelta(seconds=5))
     scheduler.start()
     yield
     scheduler.shutdown()
@@ -961,9 +971,19 @@ class SubscriptionContent(BaseModel):
     terms: str
 
 @app.get("/api/subscription-content")
-async def subscription_content(db: AsyncSession = Depends(get_db)):
+async def subscription_content(request: Request, editor: bool = False, db: AsyncSession = Depends(get_db)):
     raw = (await db.execute(text("SELECT content FROM nc_subscription_content WHERE id=1"))).scalar_one_or_none()
-    return {"ok": True, "content": json.loads(raw) if raw else NC_SUBSCRIPTION_DEFAULT}
+    content=json.loads(raw) if raw else json.loads(json.dumps(NC_SUBSCRIPTION_DEFAULT))
+    if editor and (is_owner(request.state.identity["id"]) or (request.state.admin and "subscription" in request.state.permissions)):
+        return {"ok":True,"content":content}
+    rows=(await db.execute(text("SELECT c.public_name,n.mode,COALESCE(p.maintenance,0) FROM nc_health_config c JOIN nc_nodes n ON n.id=c.node LEFT JOIN nc_health_public p ON p.node=c.node WHERE c.public_name<>''"))).all()
+    for server in content.get("servers",[]):
+        matches=[row for row in rows if row[0].strip().casefold()==str(server.get("name","")).strip().casefold()]
+        if server.get("status")=="active" and len(matches)==1:
+            _,mode,maintenance=matches[0]
+            if mode=="maintenance" or (mode=="active" and maintenance):
+                server["status"]="maintenance"
+    return {"ok":True,"content":content}
 
 @app.post("/api/admin/subscription-content")
 async def save_subscription_content(data: SubscriptionContent, request: Request, db: AsyncSession = Depends(get_db)):
@@ -1076,11 +1096,7 @@ async def nc_backup_job():
         except Exception as exc:
             nc_backup_error = type(exc).__name__
             print('NC backup failed:', nc_backup_error, flush=True)
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
-                    async with client.post('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendMessage',json={'chat_id':os.environ['OWNER_ID'],'text':'NC VPN: ошибка резервного копирования. Проверьте настройки и логи.'}) as r:
-                        if r.status != 200: print('NC backup alert failed',flush=True)
-            except Exception: print('NC backup alert failed',flush=True)
+            await nc_send_group("ALERT", "🔴 NC VPN | Ошибка резервного копирования. Проверьте ключ и логи.")
             return None
 
 async def nc_backup_startup():
@@ -1124,9 +1140,9 @@ nc_backup_send_lock = asyncio.Lock()
 @app.post('/api/admin/backup/send')
 async def nc_backup_send(request: Request, name: str):
     nc_backup_owner(request)
-    return await nc_backup_send_to_owner(name)
+    return await nc_backup_send_to_group(name)
 
-async def nc_backup_send_to_owner(name):
+async def nc_backup_send_to_group(name):
     if not re.fullmatch(r'nc-\d{8}T\d{12}Z\.sqlite\.fernet', name):
         raise HTTPException(400, 'Некорректное имя')
     if nc_backup_send_lock.locked():
@@ -1143,7 +1159,11 @@ async def nc_backup_send_to_owner(name):
         if not token:
             raise HTTPException(503, 'BOT_TOKEN не настроен')
         form = aiohttp.FormData()
-        form.add_field('chat_id', str(int(os.environ['OWNER_ID'])))
+        destination = nc_group_destination("BACKUP")
+        if not destination:
+            raise HTTPException(503, 'Укажите NC_BACKUP_CHAT_ID в переменных Amvera')
+        for field, value in destination.items():
+            form.add_field(field, str(value))
         form.add_field('caption', 'NC VPN — зашифрованная резервная копия. Храните ключ отдельно.')
         form.add_field('document', payload, filename=name, content_type='application/octet-stream')
         try:
@@ -1154,14 +1174,14 @@ async def nc_backup_send_to_owner(name):
                         raise RuntimeError('Telegram rejected document')
         except Exception as exc:
             print('NC backup delivery failed:', type(exc).__name__, flush=True)
-            raise HTTPException(502, 'Не удалось отправить файл. Откройте чат с ботом и попробуйте снова.') from None
+            raise HTTPException(502, 'Не удалось отправить файл. Проверьте группу NC Backup и права бота.') from None
         return {'ok': True}
 
 
 async def nc_backup_delivery_state():
     async with async_session() as db:
         row = (await db.execute(text("SELECT enabled,last_sent,error FROM nc_backup_delivery WHERE id=1"))).mappings().one()
-        return dict(row)
+        return {**dict(row), "group_configured": bool(nc_group_destination("BACKUP"))}
 
 class NcBackupDeliverySettings(BaseModel):
     enabled: bool
@@ -1180,16 +1200,11 @@ async def nc_backup_scheduled():
         return
     error = None
     try:
-        await nc_backup_send_to_owner(name)
+        await nc_backup_send_to_group(name)
     except Exception as exc:
         error = 'Не удалось отправить копию в Telegram'
         print('NC automatic backup delivery failed:', type(exc).__name__, flush=True)
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as client:
-                async with client.post('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/sendMessage', json={'chat_id':int(os.environ['OWNER_ID']), 'text':'NC VPN: копия создана, но автоотправка не удалась. Проверьте раздел резервных копий.'}) as r:
-                    if r.status != 200: print('NC delivery alert failed', flush=True)
-        except Exception:
-            print('NC delivery alert failed', flush=True)
+        await nc_send_group("ALERT", "🔴 NC VPN | Копия создана, но автоотправка в группу не удалась.")
     async with async_session() as db:
         if error:
             await db.execute(text("UPDATE nc_backup_delivery SET error=:error WHERE id=1"), {'error':error})
@@ -1295,8 +1310,7 @@ def nc_monitor_rates(now, data, prev):
         return None, None
     return tuple(round((data[k]-old[k])*8/dt/1_000_000, 3) if data[k]>=old[k] else None for k in ("rx","tx"))
 
-@app.post("/monitor/ingest")
-async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
+async def nc_monitor_auth(request: Request):
     supplied = request.headers.get("X-NC-Monitor-Key", "")
     if not 32 <= len(supplied) <= 256 or not supplied.isascii(): raise HTTPException(403, "Forbidden")
     key = os.getenv("NC_MONITOR_KEY", "")
@@ -1305,8 +1319,13 @@ async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
         nodes = (await db.execute(text("SELECT id,digest,mode FROM nc_nodes"))).all()
     node = next((r[0] for r in nodes if r[2] != "disabled" and ((r[1] and hmac.compare_digest(r[1],digest)) or (r[0]==1 and not r[1] and len(key)>=32 and hmac.compare_digest(key,supplied)))), None)
     if node is None: raise HTTPException(403, "Forbidden")
+    return node
+
+@app.post("/monitor/ingest")
+async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
+    node = await nc_monitor_auth(request)
     data = sample.model_dump()
-    if sample.cpu is not None and not 0 <= sample.cpu <= 100:
+    if sample.cpu is not None and (not math.isfinite(sample.cpu) or not 0 <= sample.cpu <= 100):
         raise HTTPException(400, "Invalid CPU")
     if not (0 <= sample.ram_used <= sample.ram_total and 0 <= sample.disk_used <= sample.disk_total and min(sample.ram_total, sample.disk_total, sample.cores) > 0 and min(sample.rx, sample.tx, sample.uptime) >= 0):
         raise HTTPException(400, "Invalid metrics")
@@ -1318,6 +1337,17 @@ async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
         prev = (await db.execute(text("SELECT stamp,payload FROM nc_node_latest WHERE node=:n"), {"n":node})).first()
         rx, tx = nc_monitor_rates(now, data, prev)
         data.update(rx_mbps=rx, tx_mbps=tx)
+        month = month_key()
+        usage = (await db.execute(text("SELECT month,bytes,incomplete FROM nc_health_usage WHERE node=:n"), {"n":node})).first()
+        delta = usage_delta(json.loads(prev[1]), data, now-prev[0]) if prev else None
+        if usage and usage[0] == month:
+            used = usage[1] + (delta or 0)
+            incomplete = int(bool(usage[2] or delta is None))
+        else:
+            # At rollover the interval crosses the month boundary; do not pretend to know its split.
+            used, incomplete = 0, 1
+        await db.execute(text("INSERT INTO nc_health_usage VALUES (:n,:m,:b,:i) ON CONFLICT(node) DO UPDATE SET month=excluded.month,bytes=excluded.bytes,incomplete=excluded.incomplete"), {"n":node,"m":month,"b":used,"i":incomplete})
+
         await db.execute(text("INSERT OR REPLACE INTO nc_node_history VALUES (:n,:t,:cpu,:ram,:rx,:tx)"), {"n":node,"t":now,"cpu":sample.cpu,"ram":100*sample.ram_used/sample.ram_total,"rx":rx,"tx":tx})
         await db.execute(text("DELETE FROM nc_node_history WHERE stamp < :cut"), {"cut":now-7*86400})
         await db.execute(text("INSERT INTO nc_node_latest VALUES (:n,:t,:p) ON CONFLICT(node) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"), {"n":node,"t":now,"p":json.dumps(data)})
@@ -1326,15 +1356,50 @@ async def nc_monitor_ingest(sample: NCMonitorSample, request: Request):
 
 async def nc_monitor_snapshot(db, node):
     row = (await db.execute(text("SELECT stamp,payload FROM nc_node_latest WHERE node=:n"), {"n":node})).first()
-    if not row: return {"state":"waiting","sample":None,"stamp":None}
-    data=json.loads(row[1]); age=max(0,int(time.time())-row[0]); issues=[]
-    if age>180: issues.append("Нет телеметрии более 3 минут")
+    config = (await db.execute(text("SELECT n.name,n.ip,n.mode,COALESCE(c.rw_ref,'') AS rw_ref,COALESCE(c.quota_tb,0) AS quota_tb,COALESCE(c.probe_required,0) AS probe_required,COALESCE(c.public_name,'') AS public_name FROM nc_nodes n LEFT JOIN nc_health_config c ON c.node=n.id WHERE n.id=:n"), {"n":node})).mappings().first()
+    if not config:
+        raise HTTPException(404,"Сервер не найден")
+    data = json.loads(row[1]) if row else None
+    age = max(0,int(time.time())-row[0]) if row else None
+    issues = []
+    failures = []
+    if not row:
+        pass
+    elif age>180:
+        failures.append("Нет телеметрии более 3 минут")
     else:
         if data["cpu"] is not None and data["cpu"]>=90: issues.append("CPU ≥ 90%")
         if data["ram_used"]/data["ram_total"]>=.9: issues.append("RAM ≥ 90%")
         if data["disk_used"]/data["disk_total"]>=.85: issues.append("Диск ≥ 85%")
-        issues.extend(k+": stopped" for k,v in sorted(data["services"].items()) if v=="stopped")
-    return {"state":"stale" if age>180 else "warning" if issues else "online","sample":data,"stamp":row[0],"issues":issues}
+        issues.extend(k+": остановлен" for k,v in sorted(data["services"].items()) if v=="stopped")
+    remote = None
+    if nc_panel_cache["nodes_ok"] and time.time()-nc_panel_cache["stamp"]<=150:
+        remote = remote_summary(select_remote(nc_panel_cache["nodes"], config["rw_ref"], config["name"], config["ip"]))
+        if remote and remote["disabled"] is not True and remote["connected"] is False:
+            failures.append("Remnawave: нода не подключена")
+        if remote and remote["disabled"] is True:
+            failures.append("Remnawave: нода отключена")
+    probe_rows=(await db.execute(text("SELECT kind,stamp,payload FROM nc_health_probe WHERE node=:n"),{"n":node})).all()
+    probes={}
+    for kind, stamp, payload in probe_rows:
+        probe=json.loads(payload)
+        probe.update(stamp=stamp, fresh=time.time()-stamp<=180)
+        probes[kind]=probe
+        if not probe["fresh"]:
+            issues.append("Нет свежей проверки VPN" if kind=="vpn" else "Нет свежей проверки интернета VPS")
+        elif probe["ok"] is False:
+            failures.append("Тест через VPN не прошёл" if kind=="vpn" else "VPS не выходит в интернет")
+        if kind=="egress" and probe["fresh"] and data and probe.get("load1") is not None and probe["load1"]>=2*data["cores"]:
+            issues.append("Высокая очередь процессов (load ≥ 2 на ядро)")
+    if config["probe_required"] and "vpn" not in probes:
+        issues.append("Проверка VPN ещё не поступила")
+    usage=(await db.execute(text("SELECT month,bytes,incomplete FROM nc_health_usage WHERE node=:n"),{"n":node})).first()
+    quota={"limit_tb":config["quota_tb"],"used_bytes":usage[1] if usage and usage[0]==month_key() else None,"month":month_key(),"incomplete":bool(usage[2]) if usage and usage[0]==month_key() else True}
+    issue=limit_issue(quota["used_bytes"], config["quota_tb"]*TB)
+    if issue: issues.append(issue)
+    issues=failures+issues
+    state="stale" if age is not None and age>180 else "warning" if issues else "waiting" if not row else "online"
+    return {"state":state,"sample":data,"stamp":row[0] if row else None,"issues":issues,"failures":failures,"remote":remote,"probes":probes,"quota":quota,"rw_ref":config["rw_ref"],"quota_tb":config["quota_tb"],"probe_required":bool(config["probe_required"]),"public_name":config["public_name"]}
 
 @app.get("/api/admin/monitoring")
 async def nc_monitor_view(node: int = 1):
@@ -1342,6 +1407,8 @@ async def nc_monitor_view(node: int = 1):
         result=await nc_monitor_snapshot(db,node)
         cutoff=int(time.time())-86400
         rows=(await db.execute(text("SELECT stamp/300*300 AS stamp, AVG(cpu) AS cpu, AVG(ram) AS ram, AVG(rx) AS rx, AVG(tx) AS tx FROM nc_node_history WHERE node=:n AND stamp>=:cut GROUP BY stamp/300 ORDER BY stamp/300"), {"cut":cutoff,"n":node})).all()
+        result["panel"]=nc_panel_status()
+        result["alerts_configured"]=bool(nc_group_destination("ALERT"))
         result["history"]=[dict(r._mapping) for r in rows]
         stats=(await db.execute(text("SELECT COUNT(*) AS count, AVG(cpu) AS cpu_avg, MAX(cpu) AS cpu_max, AVG(ram) AS ram_avg, MAX(ram) AS ram_max, AVG(rx) AS rx_avg, MAX(rx) AS rx_max, AVG(tx) AS tx_avg, MAX(tx) AS tx_max FROM nc_node_history WHERE node=:n AND stamp>=:cut"), {"cut":cutoff,"n":node})).first()
         result["stats"]=dict(stats._mapping)
@@ -1349,29 +1416,21 @@ async def nc_monitor_view(node: int = 1):
     return result
 
 async def nc_monitor_check():
+    await nc_refresh_panel()
+    await nc_health_transition(0, "Remnawave / API", [] if nc_panel_cache["nodes_ok"] and nc_panel_cache["stats_ok"] else ["Нет данных от API Remnawave (панель, сеть или авторизация)"])
     async with async_session() as db:
         nodes=(await db.execute(text("SELECT id,name FROM nc_nodes WHERE mode='active'"))).all()
         await db.execute(text("DELETE FROM nc_node_history WHERE stamp<:cut"),{"cut":int(time.time())-7*86400})
         await db.commit()
     for node,name in nodes:
-        async with async_session() as db:
-            s=await nc_monitor_snapshot(db,node)
-            if s["state"]=="waiting": continue
-            state="; ".join(s.get("issues",[])) or "OK"
-            old=(await db.execute(text("SELECT state FROM nc_node_alert WHERE node=:n"),{"n":node})).scalar_one_or_none()
-            await db.commit()
-            if old==state: continue
-            token=os.getenv("BOT_TOKEN"); owner=os.getenv("OWNER_ID")
-            if token and owner and (old is not None or state!="OK"):
-                try:
-                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-                        async with session.post(f"https://api.telegram.org/bot{token}/sendMessage",json={"chat_id":owner,"text":f"NC VPN | {name}: {state}"}) as r:
-                            if r.status!=200: continue
-                except Exception: continue
-            await db.execute(text("INSERT INTO nc_node_alert VALUES (:n,:s) ON CONFLICT(node) DO UPDATE SET state=excluded.state"),{"n":node,"s":state})
-            await db.execute(text("INSERT INTO nc_node_events(node,stamp,state) VALUES (:n,:t,:s)"),{"n":node,"t":int(time.time()),"s":state})
-            await db.execute(text("DELETE FROM nc_node_events WHERE node=:n AND id NOT IN (SELECT id FROM nc_node_events WHERE node=:n ORDER BY id DESC LIMIT 1000)"),{"n":node})
-            await db.commit()
+        try:
+            async with async_session() as db:
+                snap=await nc_monitor_snapshot(db,node)
+            await nc_update_public_status(node, snap)
+            if snap["state"]!="waiting" or snap["issues"]:
+                await nc_health_transition(node,name,snap["issues"], allow_recovery=(snap["remote"] is not None and snap["remote"]["connected"] is True) or (not snap["rw_ref"] and nc_panel_cache["nodes_ok"]))
+        except Exception as exc:
+            print("NC monitoring node", node, type(exc).__name__, flush=True)
 
 @app.get("/api/admin/monitoring/nodes")
 async def nc_nodes_view():
@@ -1381,7 +1440,7 @@ async def nc_nodes_view():
         for row in rows:
             d=dict(row._mapping); snap=await nc_monitor_snapshot(db,d["id"])
             d.update(snap); result.append(d)
-        return {"nodes":result}
+        return {"nodes":result,"panel":nc_panel_status(),"alerts_configured":bool(nc_group_destination("ALERT"))}
 
 class NCNodeEdit(BaseModel):
     id: int = 0
@@ -1391,12 +1450,19 @@ class NCNodeEdit(BaseModel):
     ip: str = ""
     mode: str = "active"
     rotate: bool = False
+    rw_ref: str = ""
+    public_name: str = ""
+    quota_tb: float = 0
+    quota_used_tb: float | None = None
+    probe_required: bool = False
 
 @app.post("/api/admin/monitoring/nodes")
 async def nc_nodes_edit(data: NCNodeEdit, request: Request):
     if not is_owner(request.state.identity["id"]): raise HTTPException(403,"Только владелец")
     if not (1<=len(data.name.strip())<=60 and 1<=len(data.country.strip())<=60 and len(data.flag)<=16 and len(data.ip)<=64 and data.mode in ("active","maintenance","disabled")):
         raise HTTPException(400,"Некорректные настройки")
+    if len(data.rw_ref)>150 or len(data.public_name)>150 or not math.isfinite(data.quota_tb) or not 0<=data.quota_tb<=10000 or (data.quota_used_tb is not None and (not math.isfinite(data.quota_used_tb) or not 0<=data.quota_used_tb<=100000)):
+        raise HTTPException(400,"Некорректный лимит трафика или имя ноды")
     if data.ip:
         import ipaddress
         try: ipaddress.ip_address(data.ip)
@@ -1409,6 +1475,132 @@ async def nc_nodes_edit(data: NCNodeEdit, request: Request):
             r=await db.execute(text("UPDATE nc_nodes SET name=:name,country=:country,flag=:flag,ip=:ip,mode=:mode,digest=COALESCE(:digest,digest) WHERE id=:n"),args)
             if not r.rowcount: raise HTTPException(404,"Сервер не найден")
         else:
-            await db.execute(text("INSERT INTO nc_nodes(name,country,flag,ip,mode,digest) VALUES (:name,:country,:flag,:ip,:mode,:digest)"),args)
+            r=await db.execute(text("INSERT INTO nc_nodes(name,country,flag,ip,mode,digest) VALUES (:name,:country,:flag,:ip,:mode,:digest)"),args)
+        node_id=data.id or r.lastrowid
+        await db.execute(text("INSERT INTO nc_health_config(node,rw_ref,quota_tb,probe_required,public_name) VALUES (:n,:r,:q,:p,:pub) ON CONFLICT(node) DO UPDATE SET rw_ref=excluded.rw_ref,quota_tb=excluded.quota_tb,probe_required=excluded.probe_required,public_name=excluded.public_name"),{"n":node_id,"r":data.rw_ref.strip(),"q":data.quota_tb,"p":int(data.probe_required),"pub":data.public_name.strip()})
+        if data.quota_used_tb is not None:
+            await db.execute(text("INSERT INTO nc_health_usage VALUES (:n,:m,:b,0) ON CONFLICT(node) DO UPDATE SET month=excluded.month,bytes=excluded.bytes,incomplete=0"),{"n":node_id,"m":month_key(),"b":round(data.quota_used_tb*TB)})
         await db.commit()
     return {"ok":True,"key":key}
+
+# Stage 18.5: group delivery, panel statistics and authenticated optional probes.
+nc_panel_cache = {"stamp":0, "nodes_ok":False, "stats_ok":False, "nodes":[], "unique_online":None, "total_online":None}
+
+def nc_group_destination(kind):
+    raw = os.getenv(f"NC_{kind}_CHAT_ID", "").strip()
+    if not re.fullmatch(r"-[1-9]\d{0,15}", raw):
+        return None  # Deliberately never fall back to a personal chat.
+    dest={"chat_id":int(raw)}
+    topic=os.getenv(f"NC_{kind}_TOPIC_ID", "").strip()
+    if topic:
+        if not re.fullmatch(r"[1-9]\d{0,9}", topic): return None
+        dest["message_thread_id"]=int(topic)
+    return dest
+
+async def nc_send_group(kind, message):
+    token=os.getenv("BOT_TOKEN")
+    destination=nc_group_destination(kind)
+    if not token or not destination:
+        print("NC group not configured:",kind,flush=True)
+        return False
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.post(f"https://api.telegram.org/bot{token}/sendMessage",json={**destination,"text":message[:4000]}) as response:
+                result=await response.json(content_type=None)
+                if response.status==200 and result.get("ok") is True: return True
+                print("NC group delivery HTTP",kind,response.status,flush=True)
+    except Exception as exc:
+        print("NC group delivery:",kind,type(exc).__name__,flush=True)
+    return False
+
+@app.post("/api/admin/monitoring/test-groups")
+async def nc_test_groups(request: Request):
+    if not is_owner(request.state.identity["id"]):
+        raise HTTPException(403,"Только владелец")
+    alerts, backups=await asyncio.gather(nc_send_group("ALERT","✅ NC VPN | Тест группы аварийных уведомлений."),nc_send_group("BACKUP","✅ NC VPN | Тест группы резервных копий. Архивы будут зашифрованы."))
+    return {"ok":alerts and backups,"alerts":alerts,"backups":backups}
+
+async def nc_refresh_panel():
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+        nodes,stats=await asyncio.gather(rw_call(session,"GET","/api/nodes"),rw_call(session,"GET","/api/system/stats"),return_exceptions=True)
+    fresh={"stamp":int(time.time()),"nodes_ok":False,"stats_ok":False,"nodes":[],"unique_online":None,"total_online":None}
+    try:
+        rows=remna_nodes(nodes)
+        fresh.update(nodes_ok=True,nodes=rows)
+    except Exception:
+        print("NC Remnawave nodes unavailable",flush=True)
+    if isinstance(stats,dict):
+        online=stats.get("onlineStats")
+        totals=stats.get("nodes")
+        unique=nonnegative_int(online.get("onlineNow")) if isinstance(online,dict) else None
+        total=nonnegative_int(totals.get("totalOnline")) if isinstance(totals,dict) else None
+        fresh.update(stats_ok=unique is not None,unique_online=unique,total_online=total)
+    if not fresh["stats_ok"]: print("NC Remnawave stats unavailable",flush=True)
+    nc_panel_cache.update(fresh)
+
+def nc_panel_status():
+    fresh=time.time()-nc_panel_cache["stamp"]<=150
+    return {"stamp":nc_panel_cache["stamp"] or None,"nodes_ok":fresh and nc_panel_cache["nodes_ok"],"stats_ok":fresh and nc_panel_cache["stats_ok"],"unique_online":nc_panel_cache["unique_online"] if fresh else None,"total_online":nc_panel_cache["total_online"] if fresh else None}
+
+async def nc_health_transition(node, name, issues, allow_recovery=True):
+    # A two-check debounce, persisted across process restarts. Do not mark an
+    # alert as delivered before Telegram acknowledges it. Re-alert every 6h.
+    state="; ".join(sorted(set(issues))) or "OK"
+    now=int(time.time())
+    async with async_session() as db:
+        row=(await db.execute(text("SELECT candidate,count,delivered,sent_at FROM nc_health_alert WHERE node=:n"),{"n":node})).first()
+        if state=="OK" and not allow_recovery and row and row[2] not in (None,"OK"): return
+        count=min(2,row[1]+1) if row and row[0]==state else 1
+        delivered=row[2] if row else None
+        sent_at=row[3] if row else 0
+        await db.execute(text("INSERT INTO nc_health_alert VALUES (:n,:s,:c,:d,:t) ON CONFLICT(node) DO UPDATE SET candidate=excluded.candidate,count=excluded.count"),{"n":node,"s":state,"c":count,"d":delivered,"t":sent_at})
+        await db.commit()
+    if count<2: return
+    if state==delivered and (state=="OK" or now-sent_at<21600): return
+    initial_ok=delivered is None and state=="OK"
+    if not initial_ok:
+        heading="🟢 NC VPN | Восстановлено" if state=="OK" else "🔴 NC VPN | Требует внимания"
+        note="Проверки снова в норме." if state=="OK" else "\n".join("• "+item for item in sorted(set(issues)))
+        stamp=datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M МСК")
+        msg=f"{heading}\n\n{name}\n{note}\n\n{stamp}"
+        if not await nc_send_group("ALERT",msg): return
+    async with async_session() as db:
+        await db.execute(text("UPDATE nc_health_alert SET delivered=:s,sent_at=:t WHERE node=:n"),{"n":node,"s":state,"t":now})
+        if delivered!=state:
+            await db.execute(text("INSERT INTO nc_node_events(node,stamp,state) VALUES (:n,:t,:s)"),{"n":node,"t":now,"s":state})
+            await db.execute(text("DELETE FROM nc_node_events WHERE node=:n AND id NOT IN (SELECT id FROM nc_node_events WHERE node=:n ORDER BY id DESC LIMIT 1000)"),{"n":node})
+        await db.commit()
+
+class NCProbeSample(BaseModel):
+    kind: str
+    ok: bool
+    load1: float | None = None
+
+@app.post("/monitor/probe")
+async def nc_probe_ingest(sample: NCProbeSample, request: Request):
+    node=await nc_monitor_auth(request)
+    if sample.kind not in ("egress","vpn") or (sample.load1 is not None and (not math.isfinite(sample.load1) or not 0<=sample.load1<=100000)):
+        raise HTTPException(400,"Invalid probe")
+    payload=sample.model_dump()
+    async with async_session() as db:
+        await db.execute(text("INSERT INTO nc_health_probe VALUES (:n,:k,:t,:p) ON CONFLICT(node,kind) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload"),{"n":node,"k":sample.kind,"t":int(time.time()),"p":json.dumps(payload)})
+        await db.commit()
+    return {"ok":True}
+
+async def nc_update_public_status(node, snap):
+    # Automatic label only for a confirmed outage (not CPU/traffic estimates,
+    # missing telemetry, or an inaccessible management API).
+    remote=snap.get("remote")
+    probes=snap.get("probes",{})
+    failed=bool(remote and (remote["disabled"] is True or remote["connected"] is False)) or any(p["fresh"] and not p["ok"] for p in probes.values())
+    unknown=any(not p["fresh"] for p in probes.values()) or (snap["probe_required"] and "vpn" not in probes)
+    healthy=not unknown and ((remote and remote["connected"] is True and remote["disabled"] is not True) or (probes.get("vpn",{}).get("fresh") and probes["vpn"]["ok"]))
+    candidate="failed" if failed else "healthy" if healthy else "unknown"
+    async with async_session() as db:
+        row=(await db.execute(text("SELECT candidate,count,maintenance FROM nc_health_public WHERE node=:n"),{"n":node})).first()
+        count=min(2,row[1]+1) if row and row[0]==candidate else 1
+        maintenance=int(row[2]) if row else 0
+        if count>=2 and candidate!="unknown":
+            maintenance=int(candidate=="failed")
+        await db.execute(text("INSERT INTO nc_health_public VALUES (:n,:c,:k,:m) ON CONFLICT(node) DO UPDATE SET candidate=excluded.candidate,count=excluded.count,maintenance=excluded.maintenance"),{"n":node,"c":candidate,"k":count,"m":maintenance})
+        await db.commit()
