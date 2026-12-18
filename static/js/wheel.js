@@ -109,6 +109,9 @@ function showPending(p) {
     appState.currentPendingWin = p.amount;
     appState.upgradeLevel = p.level;
     document.getElementById('win-amount').textContent = p.amount + ' ₽';
+    document.getElementById('nc-upgrade-next').textContent = p.level<10 ? (p.amount*2)+' ₽' : '—';
+    document.getElementById('nc-upgrade-start').disabled=p.level>=10;
+    document.getElementById('nc-upgrade-risk').textContent=p.level>=10?'Достигнут лимит удвоений. Заберите выигрыш.':'Шанс удвоения 50%. При неудаче этот выигрыш теряется.';
     document.getElementById('gamble-modal').classList.add('open');
 }
 async function restoreWheel() {
@@ -166,15 +169,22 @@ function startGamble() {
     if (pendingWheel.level>=10) return claimWin();
     document.getElementById('gamble-modal').classList.remove('open');
     document.getElementById('gamble-game-modal').classList.add('open');
-    document.getElementById('upgrade-title').textContent='Апгрейд x'+Math.pow(2,pendingWheel.level+1);
+    document.getElementById('upgrade-title').textContent='Апгрейд ×'+Math.pow(2,pendingWheel.level+1);
+    document.getElementById('nc-gamble-amount').textContent=pendingWheel.amount+' ₽';
+    document.getElementById('nc-gamble-target').textContent=(pendingWheel.amount*2)+' ₽';
+    document.getElementById('nc-upgrade-panel').dataset.result='';
+    document.getElementById('nc-gamble-status').textContent='При неудаче приз теряется. Баланс не списывается.';
+    document.getElementById('nc-gamble-back').disabled=false;
+    document.getElementById('gamble-spin-btn').textContent='Начать апгрейд';
     const needle=document.getElementById('gamble-needle');
-    needle.style.transition='none'; needle.style.transform='translateX(-50%) rotate(0deg)';
+    needle.style.transition='none'; needle.style.transform='translateX(-50%) rotate(0deg)'; void needle.offsetWidth;
     document.getElementById('gamble-spin-btn').disabled=false;
 }
+function ncGambleBack(){if(wheelBusy||!pendingWheel)return;document.getElementById('gamble-game-modal').classList.remove('open');showPending(pendingWheel);}
 async function runGamble() {
     if (!pendingWheel || wheelBusy) return;
     wheelBusy=true;
-    const btn=document.getElementById('gamble-spin-btn'); btn.disabled=true;
+    const btn=document.getElementById('gamble-spin-btn'); btn.disabled=true;btn.textContent='Определяем результат…';document.getElementById('nc-gamble-back').disabled=true;
     try {
         const attemptedX = 2 ** (pendingWheel.level + 1);
         const d=await wheelApi('gamble',{spin_id:pendingWheel.spin_id,level:pendingWheel.level});
@@ -183,11 +193,14 @@ async function runGamble() {
         needle.style.transition='transform 4s cubic-bezier(0.1, 0.8, 0.2, 1)';
         needle.style.transform=`translateX(-50%) rotate(${1800+(d.won?0:180)+5+Math.random()*170}deg)`;
         await new Promise(r=>setTimeout(r,4000));
+        document.getElementById('nc-upgrade-panel').dataset.result=d.won?'win':'lose';
+        document.getElementById('nc-gamble-status').textContent=d.won?'Выигрыш удвоен':'Выигрыш потерян';
+        await new Promise(r=>setTimeout(r,500));
         document.getElementById('gamble-game-modal').classList.remove('open');
         if (d.won) showPending(d.pending);
         else { tg.showAlert('Вы потеряли этот выигрыш.'); recordWheelToHistory('Апгрейд Lose ×'+attemptedX); loadTransactions(); }
     } catch(e) { tg.showAlert(e.message); }
-    finally { wheelBusy=false; btn.disabled=false; }
+    finally { wheelBusy=false; btn.disabled=false;btn.textContent='Начать апгрейд';document.getElementById('nc-gamble-back').disabled=false; }
 }
 
 function recordWheelToHistory(text) {
