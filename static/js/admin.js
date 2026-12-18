@@ -420,7 +420,7 @@ async function deleteAdminById(id) {
 let ncSubscriptionDraft=null;
 async function loadSubscriptionEditor(){
  const root=document.getElementById('nc-sub-editor'); root.textContent='Загрузка…'; ncSubscriptionDraft=null;
- try {const r=await fetch('/api/subscription-content',{cache:'no-store'}), d=await r.json(); if(!r.ok||!d.ok)throw Error(); ncSubscriptionDraft=d.content; renderSubscriptionEditor();}catch(e){root.textContent='Ошибка загрузки';}
+ try {const r=await fetch('/api/subscription-content?editor=1',{cache:'no-store'}), d=await r.json(); if(!r.ok||!d.ok)throw Error(); ncSubscriptionDraft=d.content; renderSubscriptionEditor();}catch(e){root.textContent='Ошибка загрузки';}
 }
 function renderSubscriptionEditor(){
  const c=ncSubscriptionDraft, root=document.getElementById('nc-sub-editor'); if(!c)return; root.replaceChildren();
@@ -453,9 +453,9 @@ async function loadNcBackups(){
  try{const r=await fetch('/api/admin/backup'),d=await r.json();if(!r.ok||!d.ok)throw Error('Нет доступа');
  status.textContent=(d.configured?'Шифрование настроено':'Добавьте NC_BACKUP_KEY')+'\nРасписание: 00:00, 06:00, 12:00, 18:00 МСК\nХранение: 30 дней\nСледующая копия: '+(d.next_run?new Date(d.next_run).toLocaleString():'—')+'\n'+(d.error?'Последняя ошибка: '+d.error:'Копий: '+d.files.length);
  document.getElementById('nc-backup-create').disabled=!d.configured;
- const toggle=document.getElementById('nc-backup-auto');toggle.checked=Boolean(d.delivery.enabled);toggle.disabled=false;
- document.getElementById('nc-backup-delivery-status').textContent='Последняя автоотправка: '+(d.delivery.last_sent?new Date(d.delivery.last_sent).toLocaleString():'—')+(d.delivery.error?'\n'+d.delivery.error:'');
- for(const f of d.files){const card=document.createElement('div');card.className='card';const label=document.createElement('p');label.textContent=new Date(f.created).toLocaleString()+' · '+Math.ceil(f.size/1024)+' КБ';const b=document.createElement('button');b.className='btn';b.textContent='Сохранить на компьютер';b.onclick=async()=>{if(typeof window.showSaveFilePicker!=='function'){tg.showAlert('В Telegram сохраните документ из личного чата с ботом. Нажмите «Получить в Telegram».');return;}try{const handle=await window.showSaveFilePicker({suggestedName:f.name});const res=await fetch('/api/admin/backup/download?name='+encodeURIComponent(f.name));if(!res.ok)throw Error('Не удалось получить копию');const writer=await handle.createWritable();await writer.write(await res.blob());await writer.close();tg.showAlert('Копия сохранена');}catch(e){if(e.name!=='AbortError')tg.showAlert('Не удалось сохранить файл. Используйте получение в Telegram.');}};const send=document.createElement('button');send.className='btn btn-success';send.style.marginTop='8px';send.textContent='📨 Получить в Telegram';send.onclick=async()=>{send.disabled=true;try{const res=await fetch('/api/admin/backup/send?name='+encodeURIComponent(f.name),{method:'POST'});const d=await res.json();if(!res.ok||!d.ok)throw Error(typeof d.detail==='string'?d.detail:typeof d.error==='string'?d.error:'Не удалось отправить файл');tg.showAlert('Копия отправлена в личный чат с ботом');}catch(e){tg.showAlert(e.message||'Ошибка отправки');}finally{send.disabled=false;}};card.append(label,send,b);b.style.marginTop='8px';list.append(card);}
+ const toggle=document.getElementById('nc-backup-auto');toggle.checked=Boolean(d.delivery.enabled);toggle.disabled=!d.delivery.group_configured;
+ document.getElementById('nc-backup-delivery-status').textContent=(d.delivery.group_configured?'Группа настроена':'Укажите NC_BACKUP_CHAT_ID в Amvera')+'\nПоследняя автоотправка: '+(d.delivery.last_sent?new Date(d.delivery.last_sent).toLocaleString():'—')+(d.delivery.error?'\n'+d.delivery.error:'');
+ for(const f of d.files){const card=document.createElement('div');card.className='card';const label=document.createElement('p');label.textContent=new Date(f.created).toLocaleString()+' · '+Math.ceil(f.size/1024)+' КБ';const b=document.createElement('button');b.className='btn';b.textContent='Сохранить на компьютер';b.onclick=async()=>{if(typeof window.showSaveFilePicker!=='function'){tg.showAlert('Сохраните документ из группы NC Backup. Нажмите «Отправить в группу».');return;}try{const handle=await window.showSaveFilePicker({suggestedName:f.name});const res=await fetch('/api/admin/backup/download?name='+encodeURIComponent(f.name));if(!res.ok)throw Error('Не удалось получить копию');const writer=await handle.createWritable();await writer.write(await res.blob());await writer.close();tg.showAlert('Копия сохранена');}catch(e){if(e.name!=='AbortError')tg.showAlert('Не удалось сохранить файл. Используйте отправку в группу.');}};const send=document.createElement('button');send.className='btn btn-success';send.style.marginTop='8px';send.disabled=!d.delivery.group_configured;send.textContent='📨 Отправить в группу';send.onclick=async()=>{send.disabled=true;try{const res=await fetch('/api/admin/backup/send?name='+encodeURIComponent(f.name),{method:'POST'});const d=await res.json();if(!res.ok||!d.ok)throw Error(typeof d.detail==='string'?d.detail:typeof d.error==='string'?d.error:'Не удалось отправить файл');tg.showAlert('Копия отправлена в группу NC Backup');}catch(e){tg.showAlert(e.message||'Ошибка отправки');}finally{send.disabled=false;}};card.append(label,send,b);b.style.marginTop='8px';list.append(card);}
  }catch(e){status.textContent='Ошибка загрузки';}
 }
 async function ncCreateBackup(){const b=document.getElementById('nc-backup-create');b.disabled=true;try{const r=await fetch('/api/admin/backup',{method:'POST'});const d=await r.json();if(!r.ok||!d.ok)throw Error();tg.showAlert('Копия создана');}catch(e){console.error(e);}finally{await loadNcBackups();}}
@@ -525,7 +525,13 @@ async function loadNcMonitoring(){
  const s=d.sample; const esc=ncAdminEscape; const gib=n=>(n/1073741824).toFixed(2)+' ГиБ';
  root.innerHTML='<div class="card"><h3>'+({waiting:'Ожидание агента',stale:'Нет свежих данных',warning:'Внимание',online:'Телеметрия поступает'}[d.state]||'Неизвестно')+'</h3>'+ (d.stamp?'<p>Обновлено: '+new Date(d.stamp*1000).toLocaleString()+'</p>':'')+'</div>';
  if(s){const metric=(name,pct,detail)=>`<div style="margin:14px 0">${name}: ${detail}<div style="background:var(--border);height:7px;border-radius:8px;margin-top:6px"><div style="background:var(--accent);height:7px;border-radius:8px;width:${Math.max(0,Math.min(100,pct))}%"></div></div></div>`;
- root.innerHTML+='<div class="card">'+metric('CPU · '+s.cores+' vCPU',s.cpu||0,s.cpu===null?'Нет данных':s.cpu.toFixed(1)+'%')+metric('RAM',100*s.ram_used/s.ram_total,gib(s.ram_used)+' / '+gib(s.ram_total))+metric('Диск',100*s.disk_used/s.disk_total,gib(s.disk_used)+' / '+gib(s.disk_total))+'<p>RX: '+gib(s.rx)+' · TX: '+gib(s.tx)+'</p><small>Счётчики интерфейсов с запуска, не только VPN.</small><p>Uptime: '+Math.floor(s.uptime/3600)+' ч.</p><p>Пользователи онлайн: нет данных</p></div><div class="card"><h3>Контейнеры</h3>'+Object.entries(s.services).map(([k,v])=>'<p>'+esc(k)+': '+esc(v)+'</p>').join('')+'<small>Статус процесса не гарантирует доступность VPN.</small></div>';}
+ root.innerHTML+='<div class="card">'+metric('CPU · '+s.cores+' vCPU',s.cpu||0,s.cpu===null?'Нет данных':s.cpu.toFixed(1)+'%')+metric('RAM',100*s.ram_used/s.ram_total,gib(s.ram_used)+' / '+gib(s.ram_total))+metric('Диск',100*s.disk_used/s.disk_total,gib(s.disk_used)+' / '+gib(s.disk_total))+'<p>RX: '+gib(s.rx)+' · TX: '+gib(s.tx)+'</p><small>Счётчики интерфейсов с запуска, не только VPN.</small><p>Uptime: '+Math.floor(s.uptime/3600)+' ч.</p></div><div class="card"><h3>Контейнеры</h3>'+Object.entries(s.services).map(([k,v])=>'<p>'+esc(k)+': '+esc(v)+'</p>').join('')+'<small>Статус процесса не гарантирует доступность VPN.</small></div>';}
+ const q=d.quota||{},p=d.probes||{},rem=d.remote;
+ const tb=n=>Number.isFinite(n)?(n/1e12).toFixed(3)+' ТБ':'—';
+ const probeLabel=x=>!x?'Не настроено':!x.fresh?'Нет свежих данных':x.ok?'Доступен':'Ошибка';
+ const health='<div class="card"><h3>Диагностика сервера</h3><div class="nc-health-grid"><div class="nc-health-stat"><small>Пользователи онлайн</small><b>'+esc(String(rem?.online??'—'))+'</b></div><div class="nc-health-stat"><small>Remnawave</small><b style="font-size:15px">'+(rem?rem.disabled?'Отключена':rem.connected===true?'Подключена':rem.connected===false?'Нет связи':'Неизвестно':'Не сопоставлена / нет API')+'</b></div></div><p>Интернет VPS: '+probeLabel(p.egress)+'</p><p>Внешний тест VPN: '+probeLabel(p.vpn)+'</p><p>Load avg 1 мин: '+(p.egress?.fresh&&Number.isFinite(p.egress.load1)?p.egress.load1.toFixed(2):'—')+'</p><p class="nc-health-note">Проверки интернета требуют установки дополнительного агента. Онлайн — данные Remnawave, не счётчик TCP-соединений.</p>'+ (d.issues||[]).map(x=>'<div class="nc-health-issue">'+esc(x)+'</div>').join('')+'</div>';
+ const traffic='<div class="card"><h3>Трафик за '+esc(q.month||'')+'</h3><div class="nc-health-grid"><div class="nc-health-stat"><small>Использовано (оценка)</small><b style="font-size:19px">'+tb(q.used_bytes)+'</b></div><div class="nc-health-stat"><small>Лимит</small><b style="font-size:19px">'+(q.limit_tb?q.limit_tb+' ТБ':'—')+'</b></div></div>'+(q.limit_tb&&Number.isFinite(q.used_bytes)?'<p>Осталось по оценке: '+tb(Math.max(0,q.limit_tb*1e12-q.used_bytes))+'</p>':'')+'<p class="nc-health-note">RX + TX по счётчикам VPS. Это не данные биллинга хостинга.'+(q.incomplete?' Возможны пропуски; сверяйте и задавайте начальное значение из ЛК провайдера.':' Сверяйте с личным кабинетом хостинга.')+'</p></div>';
+ root.innerHTML+=health+traffic;
  const fmt=n=>Number.isFinite(n)?n.toFixed(2):'—';
  if(s)root.innerHTML+=`<div class="card"><h3>Скорость сети</h3><p style="margin-top:12px">↓ RX: ${fmt(d.state==='stale'?null:s.rx_mbps)} Мбит/с</p><p>↑ TX: ${fmt(d.state==='stale'?null:s.tx_mbps)} Мбит/с</p><small>Средняя скорость между отправками агента, весь VPS.</small></div>`;
  const history=d.history||[], stats=d.stats||{};
@@ -536,18 +542,25 @@ async function loadNcMonitoring(){
 setInterval(()=>{const v=document.getElementById('view-admin-monitoring');if(appState.isAdmin&&v&&v.style.display==='block')loadNcMonitoring();},30000);
 
 async function ncLoadNodes(){
- const r=await fetch('/api/admin/monitoring/nodes'); if(!r.ok)throw Error(); ncNodes=(await r.json()).nodes;
+ const r=await fetch('/api/admin/monitoring/nodes'); if(!r.ok)throw Error(); const overview=await r.json(); ncNodes=overview.nodes;
  const root=document.getElementById('nc-node-list'); root.replaceChildren();
+ const panel=overview.panel||{};
+ const stats=document.createElement('div');stats.className='nc-health-grid';
+ for(const [label,value] of [['Уникальных онлайн',panel.unique_online],['Онлайн по нодам',panel.total_online]]){
+   const el=document.createElement('div');el.className='nc-health-stat';const cap=document.createElement('small');cap.textContent=label;const num=document.createElement('b');num.textContent=value??'—';el.append(cap,num);stats.append(el);
+ }
+ root.append(stats);
+ const hint=document.createElement('p');hint.className='nc-health-note';hint.textContent=(panel.stats_ok?'Remnawave: данные обновлены':'Remnawave: нет свежей статистики')+' · '+(overview.alerts_configured?'Группа аварий настроена':'Укажите NC_ALERT_CHAT_ID');root.append(hint);
  const fresh=ncNodes.filter(n=>n.mode==='active'&&['online','warning'].includes(n.state));
  const sum=k=>fresh.reduce((v,n)=>v+(Number.isFinite(n.sample?.[k])?n.sample[k]:0),0).toFixed(2);
  const info=document.createElement('p');info.textContent=`Серверов: ${ncNodes.length} · Свежие данные: ${fresh.length} · RX/TX: ${sum('rx_mbps')} / ${sum('tx_mbps')} Мбит/с (известные значения)`;root.append(info);
- for(const n of ncNodes){const b=document.createElement('button');b.className='btn';b.style.marginTop='8px';b.textContent=`${n.flag} ${n.name} · ${n.country} · ${n.mode==='active'?n.state:n.mode}`;b.onclick=()=>{ncSelectedNode=n.id;loadNcMonitoring();};if(n.id===ncSelectedNode)b.style.outline='2px solid white';root.append(b);}
+ for(const n of ncNodes){const b=document.createElement('button');b.className='btn';b.style.marginTop='8px';b.textContent=`${n.flag} ${n.name} · ${n.country} · ${n.mode==='active'?({online:'Данные поступают',warning:'Внимание',stale:'Нет связи',waiting:'Ожидание'}[n.state]||n.state):n.mode}`;b.onclick=()=>{ncSelectedNode=n.id;loadNcMonitoring();};if(n.id===ncSelectedNode)b.style.outline='2px solid white';root.append(b);}
  document.getElementById('nc-node-owner').style.display=appState.isOwner?'block':'none';
 }
 function ncCancelNode(){
  if(document.getElementById("nc-node-save").disabled)return;
  document.getElementById("nc-node-form").style.display="none";
- document.getElementById("nc-node-rotate").checked=false;
+ document.getElementById("nc-node-rotate").checked=false;document.getElementById("nc-node-used").value="";
  for(const k of ["name","country","flag","ip"])document.getElementById("nc-node-"+k).value="";
 }
 function ncEditNode(add){
@@ -556,13 +569,35 @@ function ncEditNode(add){
  const n=add?{}:ncNodes.find(n=>n.id===ncSelectedNode)||{};
  document.getElementById('nc-node-id').value=n.id||0;
  for(const k of ['name','country','flag','ip','mode'])document.getElementById('nc-node-'+k).value=n[k]||({flag:'🌐',mode:'active'}[k]||'');
+ document.getElementById('nc-node-rw-ref').value=n.rw_ref||'';
+ document.getElementById('nc-node-public-name').value=n.public_name||'';
+ document.getElementById('nc-node-quota').value=n.quota_tb||0;
+ document.getElementById('nc-node-used').value='';
+ document.getElementById('nc-node-probe').checked=Boolean(n.probe_required);
  document.getElementById('nc-node-rotate').checked=false;document.getElementById('nc-node-form').style.display='block';
 }
 async function ncSaveNode(){
  const b=document.getElementById('nc-node-save');b.disabled=true;
  try{const data={id:Number(document.getElementById('nc-node-id').value),rotate:document.getElementById('nc-node-rotate').checked};for(const k of ['name','country','flag','ip','mode'])data[k]=document.getElementById('nc-node-'+k).value.trim();
+ data.rw_ref=document.getElementById('nc-node-rw-ref').value.trim();
+ data.public_name=document.getElementById('nc-node-public-name').value.trim();
+ data.quota_tb=Number(document.getElementById('nc-node-quota').value||0);
+ const used=document.getElementById('nc-node-used').value.trim();
+ data.quota_used_tb=used===''?null:Number(used);
+ data.probe_required=document.getElementById('nc-node-probe').checked;
+ if(!Number.isFinite(data.quota_tb)||data.quota_tb<0||(data.quota_used_tb!==null&&(!Number.isFinite(data.quota_used_tb)||data.quota_used_tb<0))){tg.showAlert('Введите корректный объём трафика');return;}
  if(data.rotate&&!window.confirm('Старый ключ перестанет работать. Продолжить?'))return;
  const r=await fetch('/api/admin/monitoring/nodes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const d=await r.json();if(!r.ok||!d.ok)throw Error();
  document.getElementById('nc-node-form').style.display='none';const key=document.getElementById('nc-node-key');key.style.display=d.key?'block':'none';key.value=d.key||'';if(d.key)tg.showAlert('Скопируйте новый ключ. Повторно он не отображается.');await loadNcMonitoring();
  }catch(e){tg.showAlert('Не удалось сохранить сервер');}finally{b.disabled=false;}
+}
+
+async function ncTestGroups(button){
+ button.disabled=true;
+ try{
+  const r=await fetch('/api/admin/monitoring/test-groups',{method:'POST'});
+  if(!r.ok)throw Error('Нет доступа или ошибка сервера');
+  const d=await r.json();
+  tg.showAlert('NC Alerts: '+(d.alerts?'доставлено':'не доставлено')+'\nNC Backup: '+(d.backups?'доставлено':'не доставлено'));
+ }catch(e){tg.showAlert(e.message);}finally{button.disabled=false;}
 }
