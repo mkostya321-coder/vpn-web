@@ -141,6 +141,7 @@ async function loadTransactions() {
             if (t.type === 'wheel_lose') label = '🎡 Колесо — Lose';
             if (/^wheel_upgrade_lose_\d+$/.test(t.type)) label = '🎡 Колесо (апгрейд) — Lose ×' + t.type.split('_').pop();
             if (t.type === 'payment_confirmed') label = '💰 Пополнение';
+            if (t.type === 'payment_manual') label = '💰 Пополнение PAY';
             if (t.type && t.type.startsWith('promo_discount_')) {
                 const pct = t.type.replace('promo_discount_', '');
                 label = `🎁 Промокод (Скид. ${pct}%)`;
@@ -256,7 +257,7 @@ function updateUI() {
     } else {
         let items = appState.user.wheelHistory;
         if (!showAllWheel && items.length > 4) items = items.slice(0, 4);
-        wheelList.innerHTML = items.map(item => `<li><span>${item.date}</span><span style="color:var(--promo);">${item.prize}</span></li>`).join('');
+        wheelList.innerHTML = items.map(item => `<li><span>${ncAdminEscape(item.date)}</span><span style="color:var(--promo);">${ncAdminEscape(item.prize)}</span></li>`).join('');
         if (wheelBtn) {
             wheelBtn.style.display = appState.user.wheelHistory.length > 4 ? 'block' : 'none';
             wheelBtn.textContent = showAllWheel ? 'Свернуть' : 'Показать все';
