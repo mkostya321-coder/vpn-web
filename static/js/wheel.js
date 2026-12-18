@@ -1,23 +1,54 @@
 const canvas = document.getElementById('wheelCanvas');
 const ctx = canvas.getContext('2d');
-const centerX = canvas.width / 2, centerY = canvas.height / 2, radius = 140;
-
-function drawWheel() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const items = appState.wheelItems;
-    if(items.length === 0) return;
-    const anglePerItem = (Math.PI * 2) / items.length;
-    for (let i = 0; i < items.length; i++) {
-        const startAngle = i * anglePerItem;
-        ctx.beginPath(); ctx.fillStyle = items[i].color;
-        ctx.moveTo(centerX, centerY); ctx.arc(centerX, centerY, radius, startAngle, startAngle + anglePerItem);
-        ctx.fill(); ctx.strokeStyle = '#1c1c1e'; ctx.lineWidth = 2; ctx.stroke();
-        ctx.save(); ctx.translate(centerX, centerY); ctx.rotate(startAngle + anglePerItem / 2);
-        ctx.textAlign = 'right'; ctx.fillStyle = 'white'; ctx.font = 'bold 12px sans-serif';
-        ctx.fillText(items[i].label, radius - 10, 5); ctx.restore();
+const centerX = 150, centerY = 150, radius = 148;
+const wheelLights = document.getElementById('nc-wheel-lights');
+if (wheelLights) {
+    for (let i=0;i<24;i++) {
+        const lamp=document.createElement('span');
+        lamp.className='nc-wheel-light';
+        const a=i*Math.PI/12;
+        lamp.style.left=(50+48*Math.cos(a))+'%';
+        lamp.style.top=(50+48*Math.sin(a))+'%';
+        wheelLights.appendChild(lamp);
     }
-    ctx.beginPath(); ctx.fillStyle = '#1c1c1e'; ctx.arc(centerX, centerY, 30, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = 'var(--accent)'; ctx.lineWidth = 4; ctx.stroke();
+}
+function ncWheelColor(c) {
+    if (/^#[0-9a-f]{3}$/i.test(c||'')) return '#'+[...c.slice(1)].map(x=>x+x).join('');
+    return /^#[0-9a-f]{6}$/i.test(c||'') ? c : '#305274';
+}
+function ncWheelText(c) {
+    const n=parseInt(c.slice(1),16);
+    const linear=v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;};
+    const luminance=.2126*linear(n>>16)+.7152*linear((n>>8)&255)+.0722*linear(n&255);
+    return luminance>.179?'#071421':'#f9fcff';
+}
+function drawWheel() {
+    ctx.setTransform(canvas.width/300,0,0,canvas.height/300,0,0);
+    ctx.clearRect(0,0,300,300);
+    const items=appState.wheelItems;
+    if (!items.length) return;
+    const step=Math.PI*2/items.length;
+    for(let i=0;i<items.length;i++){
+        const a=i*step,b=a+step,color=ncWheelColor(items[i].color),ink=ncWheelText(color);
+        ctx.beginPath();ctx.moveTo(centerX,centerY);ctx.arc(centerX,centerY,radius,a,b);ctx.closePath();
+        ctx.fillStyle=color;ctx.fill();
+        const shade=ctx.createRadialGradient(centerX,centerY,25,centerX,centerY,radius);
+        shade.addColorStop(0,'rgba(0,0,0,.24)');shade.addColorStop(.64,'rgba(255,255,255,.07)');shade.addColorStop(1,'rgba(0,0,0,.10)');
+        ctx.fillStyle=shade;ctx.fill();
+        ctx.strokeStyle='rgba(230,245,255,.73)';ctx.lineWidth=1.1;ctx.stroke();
+        ctx.save();ctx.translate(centerX,centerY);ctx.rotate(a+step/2);
+        // Keep text radial and retain the actual administrator-supplied label.
+        const flip=Math.cos(a+step/2)<0;
+        if(flip)ctx.rotate(Math.PI);
+        ctx.textAlign=flip?'left':'right';ctx.textBaseline='middle';
+        ctx.fillStyle=ink;
+        const maxFont=Math.max(8,Math.min(17,Math.floor(step*93*.67)));
+        ctx.font='800 '+maxFont+'px -apple-system,BlinkMacSystemFont,Arial,sans-serif';
+        ctx.fillText(String(items[i].label),flip?-(radius-14):radius-14,0,radius-51);
+        ctx.restore();
+    }
+    ctx.beginPath();ctx.arc(centerX,centerY,radius-1,0,2*Math.PI);ctx.strokeStyle='#d9e8f7';ctx.lineWidth=2;ctx.stroke();
+    ctx.beginPath();ctx.arc(centerX,centerY,31,0,2*Math.PI);ctx.fillStyle='#111a27';ctx.fill();
 }
 
 function updateCooldownUI() {
