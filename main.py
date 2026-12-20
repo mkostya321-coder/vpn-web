@@ -1836,7 +1836,7 @@ def nc_game_dice_duel(price,randbelow=secrets.randbelow):
     player=[randbelow(6)+1 for _ in range(3)]
     chapa=[randbelow(6)+1 for _ in range(3)]
     a,b=sum(player),sum(chapa)
-    if a>b: winner="player";mult=a+b
+    if a>b: winner="player";mult=a+b/2
     elif a<b: winner="chapa";mult=(a+b)/2
     else: winner="tie";mult=a
     # Half coins are exactly representable and remain isolated demo points.
