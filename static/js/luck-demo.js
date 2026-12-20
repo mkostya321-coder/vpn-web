@@ -27,17 +27,41 @@ function ncLuckSelect(side){
     ncL('nc-luck-demo-tab').setAttribute('aria-pressed',String(side==='demo'));
     if(side==='demo')ncLuckRefresh();
 }
+const ncLuckLayouts=new Map();
 function ncLuckSlots(items){
-    // Round-robin prize categories, with Lose distributed evenly throughout the ring.
-    const winners=items.filter(i=>i.key!=='Lose'),lose=items.find(i=>i.key==='Lose'),w=[];
-    for(let n=0;n<Math.max(...winners.map(i=>i.count));n++)
-        for(const i of winners)if(n<i.count)w.push({...i,occurrence:n});
-    const total=w.length+lose.count,out=[];let wi=0,li=0;
-    for(let n=0;n<total;n++){
-        const needWin=Math.floor((n+1)*w.length/total)>Math.floor(n*w.length/total);
-        out.push(needWin?w[wi++]:{...lose,occurrence:li++});
+    // Fixed layout for each configuration: distribute repeated colors and rare bonuses across the circle.
+    const cacheKey=JSON.stringify(items.map(i=>[i.key,i.count]));
+    let layout=ncLuckLayouts.get(cacheKey);
+    if(!layout){
+        const groups=items.map((item,k)=>({key:item.key,count:item.count,k}));
+        const total=groups.reduce((sum,g)=>sum+g.count,0);
+        const bonus=g=>!['Lose','2','3','7'].includes(g.key);
+        const out=groups.flatMap(g=>Array.from({length:g.count},(_,occurrence)=>({k:g.k,occurrence,target:(occurrence+((g.k*.61803398875+.19)%1))/g.count}))).sort((a,b)=>a.target-b.target);
+        function gapCost(positions){
+            if(positions.length<2)return 0;
+            const ideal=total/positions.length;
+            return positions.reduce((v,p,i)=>v+Math.pow(((positions[(i+1)%positions.length]-p+total)%total)/ideal-1,2),0);
+        }
+        function score(){
+            const pos=groups.map(()=>[]),bp=[];let cost=0;
+            for(let i=0;i<total;i++){
+                const k=out[i].k,prev=out[(i+total-1)%total].k;pos[k].push(i);
+                if(k===prev)cost+=10;
+                if(bonus(groups[k])){bp.push(i);if(bonus(groups[prev]))cost+=6;}
+            }
+            return cost+pos.reduce((n,p)=>n+gapCost(p),0)+3*gapCost(bp);
+        }
+        let best=score(),seed=982451653;
+        function next(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return Math.floor(seed/4294967296*total);}
+        for(let i=0;i<2600;i++){
+            const a=next(),b=next();if(a===b||out[a].k===out[b].k)continue;
+            [out[a],out[b]]=[out[b],out[a]];const q=score();
+            if(q>best+1e-8)[out[a],out[b]]=[out[b],out[a]];else best=q;
+        }
+        layout=out.map(x=>({k:x.k,occurrence:x.occurrence}));
+        if(ncLuckLayouts.size>16)ncLuckLayouts.clear();ncLuckLayouts.set(cacheKey,layout);
     }
-    return out;
+    return layout.map(x=>({...items[x.k],occurrence:x.occurrence}));
 }
 function ncLuckDraw(items){
     const c=ncL('nc-luck-canvas'),ctx=c.getContext('2d'),slots=ncLuckSlots(items),R=490,step=Math.PI*2/slots.length;
@@ -51,9 +75,9 @@ function ncLuckDraw(items){
         ctx.save();ctx.translate(500,500);ctx.rotate(mid);ctx.translate(R*.64,0);
         if(Math.cos(mid)<0)ctx.rotate(Math.PI);
         // Keep the text centered in the wedge, rather than at its outer end.
-        const font=Math.max(12,Math.min(34,Math.floor(step*R*.64*.8)));
+        const font=Math.max(12,Math.min(42,Math.floor(step*R*.64*.83)));
         ctx.font='800 '+font+'px Arial,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
-        ctx.fillStyle=ncWheelText(s.color);ctx.fillText((s.key==='Lose'?'LOSE':s.multiplier?'×'+s.multiplier:s.key)+' · '+ncLuckPct(s.chance),0,0,R*.65);
+        ctx.fillStyle=ncWheelText(s.color);ctx.fillText((s.key==='Lose'?'LOSE':s.multiplier?'×'+s.multiplier:s.key),0,0,R*.65);
         ctx.restore();
     }
     ctx.beginPath();ctx.arc(500,500,R,0,Math.PI*2);ctx.strokeStyle='#c8e5fb';ctx.lineWidth=3;ctx.stroke();
@@ -80,7 +104,7 @@ function ncLuckRender(draw=true){
     for(const id of ['nc-luck-coins','nc-shop-coins'])ncLuckSet(id,ncLuckFmt(d.coins));
     for(const id of ['nc-luck-tickets','nc-shop-tickets'])ncLuckSet(id,ncLuckFmt(d.tickets));
     ncLuckSet('nc-shop-price',ncLuckFmt(d.price));
-    if(draw)ncLuckDraw(d.items);ncLuckOdds(d.items,'nc-luck-odds');ncLuckOdds(d.items,'nc-shop-odds');
+    if(draw)ncLuckDraw(d.items);ncLuckOdds(d.items,'nc-shop-odds');
     const spin=ncL('nc-luck-spin');
     spin.disabled=ncLuckBusy||!d.available||!!active;
     spin.textContent=active?'Завершите текущий раунд':!d.available?'Тестовый режим закрыт':d.tickets?'Крутить · 1 билет':'Перейти в магазин';
@@ -91,9 +115,9 @@ function ncLuckRender(draw=true){
     ncL('nc-luck-upgrade-btn').disabled=ncLuckBusy||!d.pending||d.pending.level>=10;
     if(d.pending)ncLuckSet('nc-luck-result','Тестовый приз: '+ncLuckFmt(d.pending.prize)+' NC COIN');
     ncL('nc-shop-grant').disabled=ncLuckBusy||!d.available||!d.can_grant;
-    ncL('nc-shop-grant').textContent=d.can_grant?'Получить 150 бесплатных DEMO COIN':'Бесплатные монеты получены сегодня';
+    ncL('nc-shop-grant').textContent=d.can_grant?'Получить 150 бесплатных NC COIN':'Бесплатные монеты получены сегодня';
     ncL('nc-shop-buy').disabled=ncLuckBusy||!d.available||d.coins<d.price;
-    ncL('nc-shop-buy').textContent='Получить билет · '+ncLuckFmt(d.price)+' DEMO COIN';
+    ncL('nc-shop-buy').textContent='Получить билет · '+ncLuckFmt(d.price)+' NC COIN';
     if(!d.available)ncLuckSet('nc-shop-status','Тест пока доступен только владельцу.');
 }
 async function ncLuckRefresh(){
@@ -112,7 +136,7 @@ function ncLuckSpin(){
 }
 async function ncLuckBuy(){
     if(ncLuckBusy||!ncLuckState||!ncLuckState.available)return;
-    if(!await ncConfirm('Получить один тестовый билет за '+ncLuckState.price+' бесплатных DEMO NC COIN? Реальный баланс не изменится.'))return;
+    if(!await ncConfirm('Получить один тестовый билет за '+ncLuckState.price+' бесплатных NC COIN? Реальный баланс не изменится.'))return;
     ncLuckAction('buy');
 }
 function ncLuckUpgradeOpen(){
@@ -137,36 +161,80 @@ function ncGameChoiceButton(i,symbol,label,handler,extra=''){
     const sub=document.createElement('small');sub.textContent=label;b.append(sub);
     b.disabled=ncLuckBusy||ncGameModalBusy||ncLuckState?.active?.status!=='choice';b.onclick=handler;return b;
 }
-function ncGameScene(kind,stage,reveal){
+function ncGameDie(n){
+    const d=document.createElement('div');d.className='nc-die'+(n?'':' nc-blank');
+    const faces={1:[4],2:[0,8],3:[0,4,8],4:[0,2,6,8],5:[0,2,4,6,8],6:[0,2,3,5,6,8]};
+    for(let i=0;i<9;i++){const dot=document.createElement('span');dot.className='nc-die-dot'+(faces[n]?.includes(i)?'':' off');d.append(dot);}
+    d.setAttribute('aria-label',n?'Кубик '+n:'Кубик');return d;
+}
+function ncGameStepJump(mascot,target,animated=true){
+    if(!mascot||!target)return;
+    const m=mascot.getBoundingClientRect(),t=target.getBoundingClientRect();
+    const dx=t.left+t.width/2-(m.left+m.width/2),dy=t.top+t.height*.22-m.bottom;
+    const end='translate(calc(-50% + '+dx+'px), '+dy+'px)';
+    if(animated&&mascot.animate&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+        mascot.animate([{transform:'translateX(-50%)'},{transform:'translate(calc(-50% + '+dx*.55+'px), '+(dy*.55-40)+'px)'},{transform:end}],{duration:740,easing:'ease-in-out',fill:'forwards'});
+    }
+    mascot.style.transform=end;
+}
+function ncGameDuelResult(r){
+    if(!r.player_dice)return 'Итог ×'+ncLuckFmt(r.multiplier);
+    const msg=r.winner==='player'?'Вы победили':r.winner==='chapa'?'Чапа победил':'Ничья';
+    return msg+' · '+r.player_sum+' : '+r.chapa_sum+' · ×'+ncLuckFmt(r.multiplier);
+}
+function ncGameScene(kind,stage,reveal,animate=false){
     const arena=ncL('nc-game-bonus-arena');arena.replaceChildren();
     const picked=reveal?.choice;
     if(kind==='NC Step'){
-        const mascot=document.createElement('div');mascot.className='nc-step-mascot';mascot.id='nc-game-mascot';mascot.setAttribute('aria-label','Чапа — временный маскот NC');
-        mascot.innerHTML='<span class="nc-step-face">••</span><span class="nc-step-nose"></span>';arena.append(mascot);
-        const row=document.createElement('div');row.className='nc-bonus-choices';
-        for(let i=0;i<3;i++){const b=ncGameChoiceButton(i,reveal?'×'+reveal.values[i]:'?','Платформа '+(i+1),()=>ncLuckAction('choose',i));if(picked===i)b.classList.add('nc-picked');if(reveal)b.disabled=true;row.append(b);}arena.append(row);
+        const scene=document.createElement('div');scene.className='nc-bonus-scene nc-step-scene';
+        scene.innerHTML='<div class="nc-step-cliff"></div><div class="nc-step-ground"></div><div class="nc-step-caption">Выберите платформу над пропастью</div>';
+        const row=document.createElement('div');row.className='nc-step-platforms';scene.append(row);
+        for(let i=0;i<3;i++){
+            const b=document.createElement('button');b.type='button';b.className='nc-step-platform';b.dataset.slot=i;b.textContent=reveal?'×'+reveal.values[i]:'?';
+            b.setAttribute('aria-label','Платформа '+(i+1));b.disabled=!!reveal||ncLuckBusy||ncGameModalBusy||ncLuckState?.active?.status!=='choice';b.onclick=()=>ncLuckAction('choose',i);
+            if(picked===i)b.classList.add('nc-picked');row.append(b);
+        }
+        const mascot=document.createElement('div');mascot.className='nc-step-avatar';mascot.id='nc-game-mascot';mascot.setAttribute('aria-label','Чапа, вид со спины');
+        mascot.innerHTML='<span class="back-antenna"></span><span class="back-arm"></span><span class="back-arm right"></span><span class="back-foot"></span><span class="back-foot right"></span><span class="back-body"></span><span class="back-shirt">NC</span>';
+        scene.append(mascot);arena.append(scene);
+        if(reveal)requestAnimationFrame(()=>ncGameStepJump(mascot,row.children[picked],false));
     }else if(kind==='Fast Pig'){
         const race=document.createElement('div');race.className='nc-pig-race';
         for(let i=0;i<4;i++){const lane=document.createElement('button');lane.type='button';lane.className='nc-pig-lane';lane.dataset.slot=i;lane.setAttribute('aria-label','Свинья '+(i+1));lane.disabled=!!reveal||ncLuckBusy||ncLuckState?.active?.status!=='choice';lane.onclick=()=>ncLuckAction('choose',i);
             const pig=document.createElement('span');pig.className='nc-pig-runner';pig.textContent='🐖';const mark=document.createElement('small');mark.textContent=reveal?'×'+reveal.values[i]:'№ '+(i+1);pig.append(mark);lane.append(pig);if(picked===i)lane.classList.add('nc-picked');race.append(lane);}
         arena.append(race);
     }else if(kind==='Deadly Doors'){
-        const row=document.createElement('div');row.className='nc-bonus-choices';
-        for(let i=0;i<3;i++){const v=reveal?reveal.values[i]:null,b=ncGameChoiceButton(i,reveal?(v?'×'+v:'✕'):'?','Дверь '+(i+1),()=>ncLuckAction('choose',i),'nc-door');if(picked===i)b.classList.add('nc-picked');if(reveal)b.disabled=true;row.append(b);}arena.append(row);
+        const scene=document.createElement('div');scene.className='nc-bonus-scene nc-door-scene';
+        const row=document.createElement('div');row.className='nc-door-hall';scene.append(row);
+        for(let i=0;i<3;i++){
+            const b=document.createElement('button');b.type='button';b.dataset.slot=i;b.className='nc-door-frame';b.setAttribute('aria-label','Дверь '+(i+1));
+            const reward=document.createElement('span');reward.className='nc-door-reward';reward.textContent=reveal?(reveal.values[i]?'×'+reveal.values[i]:'✕'):'';
+            const leaf=document.createElement('span');leaf.className='nc-door-leaf';leaf.innerHTML='<strong>?</strong><small>Дверь '+(i+1)+'</small>';b.append(reward,leaf);
+            if(picked===i)b.classList.add('nc-picked');if(reveal&&!animate)b.classList.add('nc-open');
+            b.disabled=!!reveal||ncLuckBusy||ncGameModalBusy||ncLuckState?.active?.status!=='choice';b.onclick=()=>ncLuckAction('choose',i);row.append(b);
+        }arena.append(scene);
     }else if(kind==='NC Round'){
-        const dice=document.createElement('div');dice.className='nc-dice-grid';
-        for(const n of reveal?.dice||['?','?','?']){const d=document.createElement('div');d.className='nc-die';d.textContent=n;dice.append(d);}arena.append(dice);
+        const scene=document.createElement('div');scene.className='nc-bonus-scene nc-duel-room';
+        scene.innerHTML='<div class="nc-duel-chair"></div><div class="nc-chapa-figure"><img src="/static/img/nc-chapa.webp" alt="Чапа"></div><div class="nc-duel-table"></div>';
+        for(const who of ['chapa','player']){
+            const label=document.createElement('div');label.className='nc-duel-label '+who;label.textContent=who==='chapa'?'Чапа':'Вы';scene.append(label);
+            const row=document.createElement('div');row.className='nc-duel-row '+who;const values=animate?null:reveal?.[who+'_dice']||(who==='player'?reveal?.dice:null);
+            for(let i=0;i<3;i++)row.append(ncGameDie(values?.[i]));
+            if(values)label.textContent+=' · '+values.reduce((a,b)=>a+b,0);
+            scene.append(row);
+        }
+        arena.append(scene);
     }
 }
 function ncGameRenderBonus(){
     const a=ncLuckState?.active;if(!a||!ncGameTitles[a.kind]){ncGameBonusClose();return;}
     if(!ncL('nc-game-bonus-modal').classList.contains('open'))return;
     ncLuckSet('nc-game-bonus-title',a.kind);
-    const hints={'NC Step':'Выберите одну из трёх платформ.','Fast Pig':'Выберите участника забега. Первое место удваивает его множитель.','Deadly Doors':'Этап '+a.stage+' из 2. '+(a.stage===2?'Первый множитель ×'+a.reveal.first+'. Крест сохраняет его.':'Выберите первую дверь.'),'NC Round':'Три кубика. Сумма значений, три одинаковых — ×24.'};
+    const hints={'NC Step':'Выберите одну из трёх платформ.','Fast Pig':'Выберите участника забега. Первое место удваивает его множитель.','Deadly Doors':'Этап '+a.stage+' из 2. '+(a.stage===2?'Первый множитель ×'+a.reveal.first+'. Крест сохраняет его.':'Выберите первую дверь.'),'NC Round':'Вы и Чапа бросаете по три кубика. Победа — сумма обоих бросков, поражение — половина, ничья — ваш результат.'};
     ncLuckSet('nc-game-bonus-hint',hints[a.kind]);
     clearInterval(ncGameClock);ncLuckSet('nc-game-bonus-clock','');ncLuckSet('nc-game-bonus-result','');
     if(a.status==='pending'){
-        ncGameScene(a.kind,a.stage,a.reveal);ncLuckSet('nc-game-bonus-result','×'+(a.reveal.multiplier||a.prize/a.price)+' · '+ncLuckFmt(a.prize)+' DEMO COIN');return;
+        ncGameScene(a.kind,a.stage,a.reveal);ncLuckSet('nc-game-bonus-result',(a.kind==='NC Round'?ncGameDuelResult(a.reveal):'×'+ncLuckFmt(a.reveal.multiplier||a.prize/a.price))+' · '+ncLuckFmt(a.prize)+' NC COIN');return;
     }
     ncGameScene(a.kind,a.stage,null);
     if(a.status==='ready'){
@@ -185,20 +253,32 @@ async function ncGameAnimate(kind,reveal){
     ncGameModalBusy=true;clearInterval(ncGameClock);
     ncL('nc-game-bonus-modal').classList.add('open');ncLuckSet('nc-game-bonus-title',kind);
     ncLuckSet('nc-game-bonus-clock','');ncLuckSet('nc-game-bonus-result','');
-    ncGameScene(kind,reveal.stage||1,kind==='NC Step'?null:reveal);
+    ncGameScene(kind,reveal.stage||1,kind==='NC Step'?null:reveal,true);
     if(kind==='NC Step'){
         const mascot=ncL('nc-game-mascot'),arena=ncL('nc-game-bonus-arena'),target=arena.querySelector('[data-slot="'+reveal.choice+'"]');
-        if(mascot&&target){target.classList.add('nc-picked');const dx=target.getBoundingClientRect().left+target.offsetWidth/2-mascot.getBoundingClientRect().left-mascot.offsetWidth/2;requestAnimationFrame(()=>mascot.style.transform='translate('+dx+'px,15px)');}await ncLuckWait(740);
-        [...arena.querySelectorAll('.nc-bonus-choice')].forEach((b,i)=>{b.firstChild.textContent='×'+reveal.values[i];b.disabled=true;});
+        if(mascot&&target){target.classList.add('nc-picked');ncGameStepJump(mascot,target);}await ncLuckWait(760);
+        [...arena.querySelectorAll('.nc-step-platform')].forEach((b,i)=>{b.textContent='×'+reveal.values[i];b.disabled=true;});
     }else if(kind==='Fast Pig'){
         const lanes=[...ncL('nc-game-bonus-arena').querySelectorAll('.nc-pig-lane')];
         lanes.forEach((lane,i)=>{const pig=lane.querySelector('.nc-pig-runner'),rank=reveal.order.indexOf(i);pig.style.transitionDuration=(1.65+rank*.40)+'s';const distance=Math.max(0,lane.clientWidth*.89-pig.offsetWidth-5);requestAnimationFrame(()=>pig.style.transform='translateX('+distance+'px)');});
         await ncLuckWait(3000);ncLuckSet('nc-game-bonus-result','Победитель — свинья № '+(reveal.order[0]+1));
     }else if(kind==='NC Round'){
-        const dice=[...ncL('nc-game-bonus-arena').querySelectorAll('.nc-die')];
-        dice.forEach(d=>{d.textContent='?';d.classList.add('nc-rolling');});await ncLuckWait(900);dice.forEach((d,i)=>{d.textContent=reveal.dice[i];d.classList.remove('nc-rolling');});
+        const scene=ncL('nc-game-bonus-arena');
+        for(const who of ['player','chapa']){
+            const values=reveal[who+'_dice']||(who==='player'?reveal.dice:null);if(!values)continue;
+            const row=scene.querySelector('.nc-duel-row.'+who),label=scene.querySelector('.nc-duel-label.'+who);
+            const name=who==='player'?'Вы':'Чапа';
+            label.textContent=name+' · бросок…';
+            row.replaceChildren(...values.map(()=>{const die=ncGameDie(6);die.classList.add('nc-rolling');return die;}));
+            await ncLuckWait(880);
+            row.replaceChildren(...values.map(ncGameDie));label.textContent=name+' · '+values.reduce((a,b)=>a+b,0);
+            await ncLuckWait(380);
+        }
+    }else if(kind==='Deadly Doors'){
+        await ncLuckWait(140);ncL('nc-game-bonus-arena').querySelectorAll('.nc-door-frame').forEach(b=>b.classList.add('nc-open'));await ncLuckWait(780);
     }else await ncLuckWait(700);
-    if(reveal.multiplier)ncLuckSet('nc-game-bonus-result','Итог ×'+reveal.multiplier+(reveal.auto?' · автоматический выбор':''));
+    if(kind==='NC Round')ncLuckSet('nc-game-bonus-result',ncGameDuelResult(reveal));
+    else if(reveal.multiplier)ncLuckSet('nc-game-bonus-result','Итог ×'+ncLuckFmt(reveal.multiplier)+(reveal.auto?' · автоматический выбор':''));
     else if(kind==='Deadly Doors')ncLuckSet('nc-game-bonus-result','Первый множитель ×'+reveal.first);
     await ncLuckWait(650);ncGameModalBusy=false;
 }
@@ -240,9 +320,9 @@ async function ncLuckAction(action,choice=-1){
             arrow.style.transform='rotate('+(1440+(result.won?0:180)+8+Math.random()*164)+'deg)';
             await ncLuckWait(2850);ncLuckSet('nc-luck-upgrade-status',result.won?'Тестовый приз удвоен!':'Тестовый приз потерян');await ncLuckWait(500);
             ncL('nc-luck-upgrade-modal').classList.remove('open');ncLuckSet('nc-luck-result',result.won?'Тестовый приз: '+ncLuckFmt(result.prize)+' NC COIN':'Апгрейд · LOSE');
-        }else if(action==='claim')ncLuckSet('nc-luck-result','Зачислено '+ncLuckFmt(result.prize)+' DEMO NC COIN');
+        }else if(action==='claim')ncLuckSet('nc-luck-result','Зачислено '+ncLuckFmt(result.prize)+' NC COIN');
         else if(action==='buy')ncLuckSet('nc-shop-status','Тестовый билет получен.');
-        else ncLuckSet('nc-shop-status','150 бесплатных DEMO NC COIN получены.');
+        else ncLuckSet('nc-shop-status','150 бесплатных NC COIN получены.');
         ncLuckState=d;ncGameOffset=offset;
         // The user receives a full 15-second choice window only after opening the bonus.
     }catch(e){
@@ -253,7 +333,7 @@ async function ncLuckAction(action,choice=-1){
         ncLuckBusy=false;ncL('nc-luck-upgrade-run').disabled=false;ncL('nc-luck-upgrade-back').disabled=false;
         ncLuckRender(action!=='spin');
         if(nextBonus){ncL('nc-game-bonus-modal').classList.add('open');ncGameRenderBonus();}
-        else if(showFinal){if(ncLuckState?.pending)ncLuckSet('nc-game-bonus-result','Итог: '+ncLuckFmt(ncLuckState.pending.prize)+' DEMO NC COIN');}
+        else if(showFinal){if(ncLuckState?.pending)ncLuckSet('nc-game-bonus-result',(ncLuckState.pending.kind==='NC Round'?ncGameDuelResult(ncLuckState.pending.reveal)+' · ':'Итог: ')+ncLuckFmt(ncLuckState.pending.prize)+' NC COIN');}
         else if(!ncLuckRetry&&action!=='spin'&&action!=='start')ncLuckRefresh();
         if(appState.isOwner&&ncL('view-admin-wheel').style.display!=='none')ncGameStats();
     }
@@ -306,14 +386,14 @@ async function ncGameStats(){
     if(!appState.isOwner)return;
     try{
         const d=await ncLuckFetch('/api/admin/demo_luck/stats'),root=ncL('nc-game-stats');root.replaceChildren();
-        const stats=[['Игроков',d.players],['Вращений',d.spins],['Призов выдано',d.won],['Проиграно билетов',d.lost_rounds],['Сумма проигранных билетов',d.lost_stakes],['Расход игроков',d.spent],['Незавершённых раундов',d.unfinished],['Результат DEMO',d.net]];
+        const stats=[['Игроков',d.players],['Вращений',d.spins],['Призов выдано',d.won],['Проиграно билетов',d.lost_rounds],['Сумма проигранных билетов',d.lost_stakes],['Расход игроков',d.spent],['Незавершённых раундов',d.unfinished],['Результат теста',d.net]];
         for(const [label,value] of stats){
             const box=document.createElement('div');box.className='nc-game-stat';
-            const name=document.createElement('span'),val=document.createElement('strong');name.textContent=label;val.textContent=(label==='Результат DEMO'&&value>0?'+':'')+ncLuckFmt(value);
-            if(label==='Результат DEMO')val.className=value>0?'nc-positive':value<0?'nc-negative':'';
+            const name=document.createElement('span'),val=document.createElement('strong');name.textContent=label;val.textContent=(label==='Результат теста'&&value>0?'+':'')+ncLuckFmt(value);
+            if(label==='Результат теста')val.className=value>0?'nc-positive':value<0?'nc-negative':'';
             box.append(name,val);root.append(box);
         }
         const detail=ncL('nc-game-stats-detail');detail.replaceChildren();
-        for(const i of d.categories){const p=document.createElement('p');p.textContent=i.kind+' — '+i.spins+' вращений · '+ncLuckFmt(i.paid)+' DEMO COIN выдано';detail.append(p);}
+        for(const i of d.categories){const p=document.createElement('p');p.textContent=i.kind+' — '+i.spins+' вращений · '+ncLuckFmt(i.paid)+' NC COIN выдано';detail.append(p);}
     }catch(e){ncLuckSet('nc-game-stats-detail',e.message);}
 }
