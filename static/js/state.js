@@ -201,7 +201,7 @@ function switchTab(tab) {
     document.getElementById('view-' + tab).style.display = 'block';
     if(document.getElementById('tab-' + tab)) document.getElementById('tab-' + tab).classList.add('active');
     
-    const titles = { home: 'Главная', profile: 'Профиль', wheel: 'Колесо', tariffs: 'Тарифы',
+    const titles = { home: 'Главная', profile: 'Профиль', wheel: 'Время удачи', shop: 'Магазин', tariffs: 'Тарифы',
                      support: 'Поддержка', promo: 'Промокод', 'admin-login': 'Вход',
                      'admin-users': 'Пользователи', 'admin-tariffs': 'Тарифы',
                      'admin-wheel': 'Колесо', 'admin-promos': 'Промокоды',
@@ -219,7 +219,7 @@ function switchTab(tab) {
     
     if(tab === 'admin-users') fetchAdminUsers();
     if(tab === 'admin-tariffs') renderAdminTariffs();
-    if(tab === 'admin-wheel') renderAdminWheelList();
+    if(tab === 'admin-wheel') {renderAdminWheelList();ncLuckAdminLoad();}
     if(tab === 'admin-promos') fetchAdminPromos();
     if(tab === 'admin-list') fetchAdminList();
     if(tab === 'admin-monitoring') loadNcMonitoring();
@@ -228,7 +228,8 @@ function switchTab(tab) {
     if(tab === 'admin-audit') loadAdminAudit();
     if(tab === 'admin-subscription') loadSubscriptionEditor();
     if(tab === 'tariffs') renderUserTariffsList();
-    if(tab === 'wheel') updateCooldownUI();
+    if(tab === 'wheel') {updateCooldownUI();ncLuckRefresh();}
+    if(tab === 'shop') ncLuckRefresh();
     if(tab === 'profile') loadTransactions();
     updateUI();
 }
