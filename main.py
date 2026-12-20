@@ -119,6 +119,16 @@ async def lifespan(app: FastAPI):
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_messages (id TEXT PRIMARY KEY, target INTEGER, title TEXT NOT NULL, body TEXT NOT NULL, actor INTEGER NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP, retry_at INTEGER NOT NULL DEFAULT 0)"))
         await db.execute(text("CREATE TABLE IF NOT EXISTS nc_message_targets (job TEXT NOT NULL, uid INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued', error TEXT, PRIMARY KEY(job,uid))"))
         await db.execute(text("CREATE INDEX IF NOT EXISTS nc_message_state_idx ON nc_message_targets(job,state)"))
+        # Standalone demo economy. Never writes to paid VPN balance.
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_game_config (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, content TEXT NOT NULL)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_game_wallet (uid INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0, grant_day TEXT NOT NULL DEFAULT '')"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_game_tickets (id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, price INTEGER NOT NULL)"))
+        await db.execute(text("CREATE INDEX IF NOT EXISTS nc_game_tickets_uid ON nc_game_tickets(uid,id)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_game_rounds (id TEXT PRIMARY KEY, uid INTEGER NOT NULL, kind TEXT NOT NULL, price INTEGER NOT NULL, status TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 0, prize INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0, secret TEXT NOT NULL DEFAULT '{}', reveal TEXT NOT NULL DEFAULT '{}', deadline INTEGER NOT NULL DEFAULT 0, paid INTEGER, created INTEGER NOT NULL)"))
+        await db.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS nc_game_active ON nc_game_rounds(uid) WHERE status<>'settled'"))
+        await db.execute(text("CREATE INDEX IF NOT EXISTS nc_game_due ON nc_game_rounds(status,deadline)"))
+        await db.execute(text("CREATE TABLE IF NOT EXISTS nc_game_ops (uid INTEGER NOT NULL, request_id TEXT NOT NULL, signature TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(uid,request_id))"))
+        await db.execute(text("INSERT OR IGNORE INTO nc_game_config VALUES (1,1,:c)"), {"c":json.dumps(NC_GAME_DEFAULT,ensure_ascii=False)})
         # A previous process may have sent a message just before exiting; do not resend it blindly.
         await db.execute(text("UPDATE nc_message_targets SET state='unknown',error='Прервано перезапуском' WHERE state='sending'"))
 
@@ -136,6 +146,7 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(nc_backup_startup, "date", run_date=datetime.now(timezone.utc)+timedelta(seconds=10))
     scheduler.add_job(nc_monitor_check, "interval", seconds=60, max_instances=1, coalesce=True, next_run_time=datetime.now(timezone.utc)+timedelta(seconds=5))
     scheduler.add_job(nc_message_worker, "interval", seconds=3, max_instances=1, coalesce=True)
+    scheduler.add_job(nc_game_expire, "interval", seconds=5, max_instances=1, coalesce=True)
     scheduler.start()
     yield
     scheduler.shutdown()
@@ -413,7 +424,7 @@ async def protect_api(request: Request, call_next):
         request.state.admin = admin
         request.state.permissions = permissions
         method = request.method
-        owner_only = path.startswith(("/api/admin/backup", "/api/admin/messages")) or path == "/api/admin/pay_topup" or path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
+        owner_only = path.startswith(("/api/admin/backup", "/api/admin/messages", "/api/admin/demo_luck")) or path == "/api/admin/pay_topup" or path in ("/api/admin/list", "/api/admin/create", "/api/admin/acl", "/api/admin/audit") or bool(re.fullmatch(r"/api/admin/\d+", path))
         privileged = (path.startswith("/api/admin/") and path not in ("/api/admin/login", "/api/admin/logout", "/api/admin/me")) or path == "/api/users/all" or (method != "GET" and (path.startswith("/api/tariffs") or path.startswith("/api/wheel_items")))
         if (owner_only and not owner) or (privileged and not admin):
             raise HTTPException(403, "Access denied")
@@ -1752,3 +1763,225 @@ async def nc_message_worker():
                 await db.commit()
             if delay: break
             await asyncio.sleep(.2)
+
+# NC Game: free, non-transferable DEMO COIN and simulated tickets, no cash or service value.
+NC_GAME_KEYS=("Lose","2","3","7","NC Step","Fast Pig","Deadly Doors","NC Round")
+NC_GAME_DEFAULT={"public":False,"price":15,"items":[
+    {"key":k,"count":c,"multiplier":m,"color":co} for k,c,m,co in zip(NC_GAME_KEYS,
+      (21,13,7,4,2,2,1,1),(0,2,3,7,0,0,0,0),
+      ("#2c3548","#346fb5","#338b8f","#b88039","#8762ba","#b45d83","#46816a","#d6ae5d"))]}
+NC_GAME_RNG=secrets.SystemRandom()
+def nc_game_items(config):
+    total=sum(i["count"] for i in config["items"])
+    return [{**i,"chance":i["count"]/total*100} for i in config["items"]]
+def nc_game_pick(config,randbelow=secrets.randbelow):
+    point=randbelow(sum(i["count"] for i in config["items"]))
+    for i in config["items"]:
+        if point<i["count"]:return i,point
+        point-=i["count"]
+    raise RuntimeError("Invalid wheel")
+class NcGameSector(BaseModel):
+    key:str
+    count:int
+    multiplier:int
+    color:str
+class NcGameSettings(BaseModel):
+    revision:int
+    public:bool
+    price:int
+    items:list[NcGameSector]
+class NcGameAction(BaseModel):
+    action:str
+    request_id:str
+    revision:int=0
+    round_id:str=""
+    level:int=0
+    stage:int=0
+    choice:int=-1
+
+def nc_game_validate(data):
+    if not 1<=data.price<=100000 or len(data.items)!=8 or tuple(i.key for i in data.items)!=NC_GAME_KEYS:
+        raise HTTPException(400,"Некорректная цена или категории")
+    if any(not 1<=i.count<=80 or not re.fullmatch(r"#[a-fA-F0-9]{6}",i.color) or not 0<=i.multiplier<=100 or (i.multiplier>0)!=(i.key in ("2","3","7")) for i in data.items):
+        raise HTTPException(400,"Проверьте количество, цвет и множитель")
+    if sum(i.count for i in data.items)>100:raise HTTPException(400,"Не более 100 секторов")
+    return {"public":data.public,"price":data.price,"items":[i.model_dump() for i in data.items]}
+
+async def nc_game_config(db):
+    row=(await db.execute(text("SELECT revision,content FROM nc_game_config WHERE id=1"))).first()
+    if not row:raise HTTPException(503,"Демо не настроено")
+    return row[0],json.loads(row[1])
+
+async def nc_game_active(db,uid):
+    row=(await db.execute(text("SELECT * FROM nc_game_rounds WHERE uid=:u AND status<>'settled'"),{"u":uid})).mappings().first()
+    return dict(row) if row else None
+
+def nc_game_public(row):
+    if not row:return None
+    return {"round_id":row["id"],"kind":row["kind"],"price":row["price"],"stage":row["stage"],"status":row["status"],"prize":row["prize"],"level":row["level"],"deadline":row["deadline"],"reveal":json.loads(row["reveal"]),"paid":row["paid"]}
+
+async def nc_game_state(db,uid,rev,config,owner):
+    a=(await db.execute(text("SELECT coins,grant_day FROM nc_game_wallet WHERE uid=:u"),{"u":uid})).first()
+    tickets=(await db.execute(text("SELECT COUNT(*) FROM nc_game_tickets WHERE uid=:u"),{"u":uid})).scalar()
+    first=(await db.execute(text("SELECT price FROM nc_game_tickets WHERE uid=:u ORDER BY id LIMIT 1"),{"u":uid})).first()
+    active=await nc_game_active(db,uid)
+    last=(await db.execute(text("SELECT * FROM nc_game_rounds WHERE uid=:u ORDER BY created DESC,rowid DESC LIMIT 1"),{"u":uid})).mappings().first()
+    day=datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
+    return {"ok":True,"demo":True,"available":bool(config["public"] or owner),"revision":rev,"price":config["price"],"items":nc_game_items(config),
+        "coins":a[0] if a else 0,"tickets":tickets,"ticket_price":first[0] if first else None,"can_grant":not a or a[1]!=day,
+        "active":nc_game_public(active),"pending":nc_game_public(active) if active and active["status"]=="pending" else None,
+        "last":nc_game_public(last),"server_time":int(time.time())}
+
+def nc_game_secret(kind,stage=1):
+    if kind=="NC Step":return {"values":[NC_GAME_RNG.choice((1,2,5,7,14)) for _ in range(3)]}
+    if kind=="Fast Pig":return {"values":NC_GAME_RNG.sample([3,5,10,15,20],4),"order":NC_GAME_RNG.sample(list(range(4)),4)}
+    if kind=="Deadly Doors":return {"values":NC_GAME_RNG.sample([2,3,4,5] if stage==1 else [0,10,15,20],3)}
+    raise RuntimeError("Unknown bonus")
+
+async def nc_game_choose(db,row,choice,now):
+    if row["status"]!="choice":raise HTTPException(409,"Этап уже завершён")
+    secret=json.loads(row["secret"]);previous=json.loads(row["reveal"]);values=secret["values"]
+    auto=now>=row["deadline"]
+    if auto:choice=secrets.randbelow(len(values))
+    elif not 0<=choice<len(values):raise HTTPException(400,"Выберите доступный вариант")
+    value=values[choice];kind=row["kind"];stage=row["stage"]
+    reveal={"stage":stage,"values":values,"choice":choice,"auto":auto}
+    if kind=="Fast Pig":
+        order=secret["order"];reveal["order"]=order
+        multiplier=value*(2 if order[0]==choice else 1)
+    elif kind=="Deadly Doors" and stage==1:
+        reveal["first"]=value
+        new_secret=nc_game_secret(kind,2)
+        await db.execute(text("UPDATE nc_game_rounds SET status='ready',stage=2,secret=:s,reveal=:r,deadline=0 WHERE id=:i"),
+            {"s":json.dumps(new_secret),"r":json.dumps(reveal),"i":row["id"]})
+        return reveal
+    elif kind=="Deadly Doors":
+        first=previous["first"];reveal["first"]=first
+        multiplier=first+value  # zero (cross) preserves first multiplier
+    else:multiplier=value
+    reveal["multiplier"]=multiplier
+    await db.execute(text("UPDATE nc_game_rounds SET status='pending',prize=:p,reveal=:r,secret='{}',deadline=0 WHERE id=:i"),
+        {"p":multiplier*row["price"],"r":json.dumps(reveal),"i":row["id"]})
+    return reveal
+
+async def nc_game_expire():
+    # Finish abandoned choices fairly, without charging anything or touching paid balances.
+    async with async_session() as db:
+        await db.execute(text("BEGIN IMMEDIATE"))
+        now=int(time.time())
+        rows=(await db.execute(text("SELECT * FROM nc_game_rounds WHERE status='choice' AND deadline<=:t ORDER BY deadline LIMIT 100"),{"t":now})).mappings().all()
+        for row in rows:await nc_game_choose(db,dict(row),-1,now)
+        await db.commit()
+
+@app.get("/api/demo_luck")
+async def nc_game_status(request:Request,db:AsyncSession=Depends(get_db)):
+    uid=request.state.identity["id"]
+    await db.execute(text("BEGIN IMMEDIATE"))
+    u=await db.get(User,uid)
+    if not u or u.is_blocked:raise HTTPException(403,"Аккаунт недоступен")
+    active=await nc_game_active(db,uid);now=int(time.time())
+    if active and active["status"]=="choice" and active["deadline"]<=now:await nc_game_choose(db,active,-1,now)
+    rev,config=await nc_game_config(db)
+    out=await nc_game_state(db,uid,rev,config,is_owner(uid));await db.commit();return out
+
+@app.get("/api/admin/demo_luck")
+async def nc_game_admin_get(request:Request,db:AsyncSession=Depends(get_db)):
+    if not is_owner(request.state.identity["id"]):raise HTTPException(403,"Только владелец")
+    rev,config=await nc_game_config(db)
+    return {"ok":True,"revision":rev,**config,"items":nc_game_items(config)}
+
+@app.post("/api/admin/demo_luck")
+async def nc_game_admin_save(data:NcGameSettings,request:Request,db:AsyncSession=Depends(get_db)):
+    if not is_owner(request.state.identity["id"]):raise HTTPException(403,"Только владелец")
+    config=nc_game_validate(data)
+    await db.execute(text("BEGIN IMMEDIATE"))
+    rev,_=await nc_game_config(db)
+    if rev!=data.revision:raise HTTPException(409,"Обновите редактор: настройки изменились")
+    await db.execute(text("UPDATE nc_game_config SET revision=revision+1,content=:c WHERE id=1"),{"c":json.dumps(config,ensure_ascii=False)})
+    await db.commit()
+    return {"ok":True,"revision":rev+1}
+
+@app.get("/api/admin/demo_luck/stats")
+async def nc_game_stats(request:Request,db:AsyncSession=Depends(get_db)):
+    if not is_owner(request.state.identity["id"]):raise HTTPException(403,"Только владелец")
+    row=(await db.execute(text("""SELECT COUNT(*) AS spins,COUNT(DISTINCT uid) AS players,
+        COALESCE(SUM(CASE WHEN status='settled' THEN price ELSE 0 END),0) AS spent,
+        COALESCE(SUM(CASE WHEN status='settled' THEN paid ELSE 0 END),0) AS won,
+        COALESCE(SUM(CASE WHEN status='settled' AND paid=0 THEN price ELSE 0 END),0) AS lost_stakes,
+        COALESCE(SUM(CASE WHEN status='settled' AND paid=0 THEN 1 ELSE 0 END),0) AS lost_rounds,
+        COALESCE(SUM(CASE WHEN status<>'settled' THEN 1 ELSE 0 END),0) AS unfinished
+        FROM nc_game_rounds"""))).mappings().first()
+    by=(await db.execute(text("SELECT kind,COUNT(*) AS spins,COALESCE(SUM(CASE WHEN status='settled' THEN paid ELSE 0 END),0) AS paid FROM nc_game_rounds GROUP BY kind ORDER BY kind"))).mappings().all()
+    d=dict(row);d["net"]=d["spent"]-d["won"]
+    return {"ok":True,"demo":True,**d,"categories":[dict(x) for x in by]}
+
+@app.post("/api/demo_luck/action")
+async def nc_game_action(data:NcGameAction,request:Request,db:AsyncSession=Depends(get_db)):
+    uid=request.state.identity["id"];action=data.action
+    if action not in ("grant","buy","spin","start","choose","claim","upgrade") or not re.fullmatch(r"[a-f0-9]{32}",data.request_id):
+        raise HTTPException(400,"Некорректная операция")
+    sig=json.dumps([action,data.revision,data.round_id,data.level,data.stage,data.choice],separators=(",",":"))
+    await db.execute(text("BEGIN IMMEDIATE"))
+    u=await db.get(User,uid)
+    if not u or u.is_blocked:raise HTTPException(403,"Аккаунт недоступен")
+    owner=is_owner(uid);rev,config=await nc_game_config(db)
+    old=(await db.execute(text("SELECT signature,result FROM nc_game_ops WHERE uid=:u AND request_id=:r"),{"u":uid,"r":data.request_id})).first()
+    if old:
+        if old[0]!=sig:raise HTTPException(409,"Номер операции уже использован")
+        out=await nc_game_state(db,uid,rev,config,owner);await db.commit();return {**out,"result":json.loads(old[1]),"duplicate":True}
+    if not (config["public"] or owner) and action in ("grant","buy","spin"):raise HTTPException(403,"Демо закрыто")
+    if action in ("buy","spin") and data.revision!=rev:raise HTTPException(409,"Условия изменились. Обновите цену и шансы.")
+    await db.execute(text("INSERT OR IGNORE INTO nc_game_wallet(uid) VALUES (:u)"),{"u":uid})
+    coins,grant_day=(await db.execute(text("SELECT coins,grant_day FROM nc_game_wallet WHERE uid=:u"),{"u":uid})).first()
+    active=await nc_game_active(db,uid);now=int(time.time());result={"action":action}
+    if action=="grant":
+        day=datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
+        if grant_day==day:raise HTTPException(409,"Бесплатные монеты сегодня уже получены")
+        coins+=150;grant_day=day
+    elif action=="buy":
+        price=config["price"]
+        if coins<price:raise HTTPException(400,"Не хватает тестовых NC COIN")
+        if (await db.execute(text("SELECT COUNT(*) FROM nc_game_tickets WHERE uid=:u"),{"u":uid})).scalar()>=10000:raise HTTPException(400,"Лимит билетов")
+        coins-=price
+        await db.execute(text("INSERT INTO nc_game_tickets(uid,price) VALUES (:u,:p)"),{"u":uid,"p":price})
+    elif action=="spin":
+        if active:raise HTTPException(409,"Сначала завершите предыдущий раунд")
+        ticket=(await db.execute(text("SELECT id,price FROM nc_game_tickets WHERE uid=:u ORDER BY id LIMIT 1"),{"u":uid})).first()
+        if not ticket:raise HTTPException(400,"Нет тестовых билетов")
+        ticket_id,price=ticket
+        await db.execute(text("DELETE FROM nc_game_tickets WHERE id=:i AND uid=:u"),{"i":ticket_id,"u":uid})
+        item,occurrence=nc_game_pick(config);kind=item["key"];rid=secrets.token_hex(16)
+        status="settled" if kind=="Lose" else "pending";prize=price*item["multiplier"];stage=0;secret={};reveal={};deadline=0;paid=0 if status=="settled" else None
+        if kind in ("NC Step","Fast Pig","Deadly Doors"):
+            status="ready";stage=1;secret=nc_game_secret(kind);deadline=0
+        elif kind=="NC Round":
+            dice=[secrets.randbelow(6)+1 for _ in range(3)]
+            mult=24 if len(set(dice))==1 else sum(dice);prize=price*mult
+            reveal={"dice":dice,"multiplier":mult}
+        await db.execute(text("INSERT INTO nc_game_rounds(id,uid,kind,price,status,stage,prize,secret,reveal,deadline,paid,created) VALUES (:i,:u,:k,:p,:s,:g,:w,:x,:r,:d,:a,:t)"),
+            {"i":rid,"u":uid,"k":kind,"p":price,"s":status,"g":stage,"w":prize,"x":json.dumps(secret),"r":json.dumps(reveal),"d":deadline,"a":paid,"t":now})
+        result.update({"key":kind,"occurrence":occurrence,"items":nc_game_items(config),"round_id":rid,"prize":prize,"price":price,"reveal":reveal})
+    else:
+        if not active or active["id"]!=data.round_id:raise HTTPException(409,"Раунд уже изменился")
+        if action=="start":
+            if active["status"] not in ("ready","choice") or active["stage"]!=data.stage:raise HTTPException(409,"Этап изменился")
+            if active["status"]=="ready":await db.execute(text("UPDATE nc_game_rounds SET status='choice',deadline=:d WHERE id=:i"),{"d":now+15,"i":active["id"]})
+        elif action=="choose":
+            if active["status"]!="choice" or active["stage"]!=data.stage:raise HTTPException(409,"Этап уже завершён. Обновите экран.")
+            result["reveal"]=await nc_game_choose(db,active,data.choice,now)
+            result["kind"]=active["kind"]
+        else:
+            if active["status"]!="pending" or active["level"]!=data.level:raise HTTPException(409,"Приз уже изменился")
+            prize=active["prize"]
+            if action=="claim":
+                coins+=prize;result["prize"]=prize
+                await db.execute(text("UPDATE nc_game_rounds SET status='settled',paid=:p WHERE id=:i"),{"p":prize,"i":active["id"]})
+            else:
+                if active["level"]>=10:raise HTTPException(400,"Лимит удвоений")
+                won=bool(secrets.randbelow(2));result.update({"won":won,"prize":prize*2 if won else 0})
+                if won:await db.execute(text("UPDATE nc_game_rounds SET prize=:p,level=level+1 WHERE id=:i"),{"p":prize*2,"i":active["id"]})
+                else:await db.execute(text("UPDATE nc_game_rounds SET status='settled',paid=0,prize=0 WHERE id=:i"),{"i":active["id"]})
+    await db.execute(text("UPDATE nc_game_wallet SET coins=:c,grant_day=:d WHERE uid=:u"),{"c":coins,"d":grant_day,"u":uid})
+    await db.execute(text("INSERT INTO nc_game_ops VALUES (:u,:r,:s,:v)"),{"u":uid,"r":data.request_id,"s":sig,"v":json.dumps(result,ensure_ascii=False)})
+    out=await nc_game_state(db,uid,rev,config,owner);await db.commit()
+    return {**out,"result":result,"duplicate":False}
