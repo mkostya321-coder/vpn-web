@@ -230,7 +230,7 @@ function ncGameRenderBonus(){
     const a=ncLuckState?.active;if(!a||!ncGameTitles[a.kind]){ncGameBonusClose();return;}
     if(!ncL('nc-game-bonus-modal').classList.contains('open'))return;
     ncLuckSet('nc-game-bonus-title',a.kind);
-    const hints={'NC Step':'Выберите одну из трёх платформ.','Fast Pig':'Выберите участника забега. Первое место удваивает его множитель.','Deadly Doors':'Этап '+a.stage+' из 2. '+(a.stage===2?'Первый множитель ×'+a.reveal.first+'. Крест сохраняет его.':'Выберите первую дверь.'),'NC Round':'Вы и Чапа бросаете по три кубика. Победа — сумма обоих бросков, поражение — половина, ничья — ваш результат.'};
+    const hints={'NC Step':'Выберите одну из трёх платформ.','Fast Pig':'Выберите участника забега. Первое место удваивает его множитель.','Deadly Doors':'Этап '+a.stage+' из 2. '+(a.stage===2?'Первый множитель ×'+a.reveal.first+'. Крест сохраняет его.':'Выберите первую дверь.'),'NC Round':'Вы и Чапа бросаете по три кубика. Победа — ваш бросок плюс половина броска Чапы, поражение — половина общей суммы, ничья — ваш результат.'};
     ncLuckSet('nc-game-bonus-hint',hints[a.kind]);
     clearInterval(ncGameClock);ncLuckSet('nc-game-bonus-clock','');ncLuckSet('nc-game-bonus-result','');
     if(a.status==='pending'){
