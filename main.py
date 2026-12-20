@@ -1832,6 +1832,17 @@ async def nc_game_state(db,uid,rev,config,owner):
         "active":nc_game_public(active),"pending":nc_game_public(active) if active and active["status"]=="pending" else None,
         "last":nc_game_public(last),"server_time":int(time.time())}
 
+def nc_game_dice_duel(price,randbelow=secrets.randbelow):
+    player=[randbelow(6)+1 for _ in range(3)]
+    chapa=[randbelow(6)+1 for _ in range(3)]
+    a,b=sum(player),sum(chapa)
+    if a>b: winner="player";mult=a+b
+    elif a<b: winner="chapa";mult=(a+b)/2
+    else: winner="tie";mult=a
+    # Half coins are exactly representable and remain isolated demo points.
+    prize=price*mult
+    return {"player_dice":player,"chapa_dice":chapa,"player_sum":a,"chapa_sum":b,"winner":winner,"multiplier":mult},prize
+
 def nc_game_secret(kind,stage=1):
     if kind=="NC Step":return {"values":[NC_GAME_RNG.choice((1,2,5,7,14)) for _ in range(3)]}
     if kind=="Fast Pig":return {"values":NC_GAME_RNG.sample([3,5,10,15,20],4),"order":NC_GAME_RNG.sample(list(range(4)),4)}
@@ -1955,9 +1966,7 @@ async def nc_game_action(data:NcGameAction,request:Request,db:AsyncSession=Depen
         if kind in ("NC Step","Fast Pig","Deadly Doors"):
             status="ready";stage=1;secret=nc_game_secret(kind);deadline=0
         elif kind=="NC Round":
-            dice=[secrets.randbelow(6)+1 for _ in range(3)]
-            mult=24 if len(set(dice))==1 else sum(dice);prize=price*mult
-            reveal={"dice":dice,"multiplier":mult}
+            reveal,prize=nc_game_dice_duel(price)
         await db.execute(text("INSERT INTO nc_game_rounds(id,uid,kind,price,status,stage,prize,secret,reveal,deadline,paid,created) VALUES (:i,:u,:k,:p,:s,:g,:w,:x,:r,:d,:a,:t)"),
             {"i":rid,"u":uid,"k":kind,"p":price,"s":status,"g":stage,"w":prize,"x":json.dumps(secret),"r":json.dumps(reveal),"d":deadline,"a":paid,"t":now})
         result.update({"key":kind,"occurrence":occurrence,"items":nc_game_items(config),"round_id":rid,"prize":prize,"price":price,"reveal":reveal})
