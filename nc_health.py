@@ -62,3 +62,28 @@ def limit_issue(used, limit):
     if ratio >= .95: return "Трафик: ≥ 95% лимита по оценке"
     if ratio >= .8: return "Трафик: ≥ 80% лимита по оценке"
     return None
+
+
+# These containers run on the separate management VPS, not on NC VPN nodes.
+# Match only exact known panel service names. Never match prefixes, because
+# remnawave-node / remnanode are actual VPN-node services.
+PANEL_ONLY_SERVICES = frozenset({
+    "remnawave",
+    "remnawave-panel",
+    "remnawave-db",
+    "remnawave-postgres",
+    "remnawave-redis",
+    "remnawave-valkey",
+    "remnawave-subscription-page",
+})
+
+def split_node_services(services):
+    """Keep actual node services monitored; keep panel names separate for UI.
+    All entries in nc_nodes represent VPN exit nodes. The panel is monitored
+    centrally through the existing authenticated Remnawave API checks.
+    """
+    required, panel_only = {}, {}
+    for name, state in services.items():
+        target = panel_only if name.strip().casefold() in PANEL_ONLY_SERVICES else required
+        target[name] = state
+    return required, panel_only
