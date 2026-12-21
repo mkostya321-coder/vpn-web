@@ -3,5 +3,5 @@ uvicorn[standard]
 aiohttp
 sqlalchemy[asyncio]
 aiosqlite
-apscheduler
-cryptography>=44,<47
+apscheduler>=3,<4
+cryptography
