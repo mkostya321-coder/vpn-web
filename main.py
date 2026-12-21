@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import List
 from nc_payments import payment_router, init_payments, poll_payments
-from nc_health import TB, month_key, nonnegative_int, remna_nodes, select_remote, remote_summary, usage_delta, limit_issue
+from nc_health import TB, month_key, nonnegative_int, remna_nodes, select_remote, remote_summary, usage_delta, limit_issue, split_node_services
 
 from database import (init_db, get_db, User, Tariff, 
                        PromoCode, UserPromo, Transaction, Admin, async_session, DB_PATH)
@@ -1231,6 +1231,12 @@ async def nc_monitor_snapshot(db, node):
     if not config:
         raise HTTPException(404,"Сервер не найден")
     data = json.loads(row[1]) if row else None
+    panel_only_services = {}
+    if data is not None:
+        # Legacy agents can still report containers moved to the management VPS.
+        # Do not mutate or discard persisted raw telemetry. The central panel API
+        # and actual VPN processes retain their independent failure checks.
+        data["services"], panel_only_services = split_node_services(data.get("services", {}))
     age = max(0,int(time.time())-row[0]) if row else None
     issues = []
     failures = []
@@ -1270,7 +1276,7 @@ async def nc_monitor_snapshot(db, node):
     if issue: issues.append(issue)
     issues=failures+issues
     state="stale" if age is not None and age>180 else "warning" if issues else "waiting" if not row else "online"
-    return {"state":state,"sample":data,"stamp":row[0] if row else None,"issues":issues,"failures":failures,"remote":remote,"probes":probes,"quota":quota,"rw_ref":config["rw_ref"],"quota_tb":config["quota_tb"],"probe_required":bool(config["probe_required"]),"public_name":config["public_name"]}
+    return {"state":state,"sample":data,"panel_only_services":sorted(panel_only_services),"stamp":row[0] if row else None,"issues":issues,"failures":failures,"remote":remote,"probes":probes,"quota":quota,"rw_ref":config["rw_ref"],"quota_tb":config["quota_tb"],"probe_required":bool(config["probe_required"]),"public_name":config["public_name"]}
 
 @app.get("/api/admin/monitoring")
 async def nc_monitor_view(node: int = 1):
