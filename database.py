@@ -1,0 +1,105 @@
+import os
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import text
+from datetime import datetime
+
+DB_PATH = os.path.abspath(os.getenv("NC_DB_PATH", "/data/vpn_users.db"))
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+DATABASE_URL = "sqlite+aiosqlite:///" + DB_PATH
+engine = create_async_engine(DATABASE_URL, echo=False)
+async_session = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(nullable=True)
+    nickname: Mapped[str] = mapped_column(default="User")
+    balance: Mapped[float] = mapped_column(default=0.0)
+    is_blocked: Mapped[bool] = mapped_column(default=False)
+    selected_devices: Mapped[int] = mapped_column(default=1)
+    daily_price: Mapped[int] = mapped_column(default=6)
+    active_fixed_desc: Mapped[str] = mapped_column(nullable=True)
+    active_fixed_expires: Mapped[datetime] = mapped_column(nullable=True)
+    active_fixed_devices: Mapped[int] = mapped_column(nullable=True)
+    fixed_paid: Mapped[float | None] = mapped_column(nullable=True)
+    fixed_days: Mapped[int | None] = mapped_column(nullable=True)
+    last_spin: Mapped[datetime] = mapped_column(nullable=True)
+
+class Tariff(Base):
+    __tablename__ = "tariffs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    price: Mapped[int]
+    desc: Mapped[str]
+    days: Mapped[int]
+    devices: Mapped[int]
+    limit_count: Mapped[int] = mapped_column(default=0)
+    sold_count: Mapped[int] = mapped_column(default=0)
+
+class PromoCode(Base):
+    __tablename__ = "promo_codes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(unique=True, index=True)
+    discount_percent: Mapped[int] = mapped_column(default=0)
+    balance_bonus: Mapped[float] = mapped_column(default=0.0)
+    usage_limit: Mapped[int] = mapped_column(default=0)
+    used_count: Mapped[int] = mapped_column(default=0)
+    valid_days: Mapped[int] = mapped_column(default=0)
+    is_active: Mapped[bool] = mapped_column(default=True)
+
+class UserPromo(Base):
+    __tablename__ = "user_promos"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    promo_code: Mapped[str] = mapped_column(index=True)
+    used_at: Mapped[datetime] = mapped_column(default=datetime.now)
+    expires_at: Mapped[datetime] = mapped_column(nullable=True)
+
+class Transaction(Base):
+    __tablename__ = "transactions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    amount: Mapped[float]
+    type: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(default=datetime.now)
+
+class Admin(Base):
+    __tablename__ = "admins"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    tg_username: Mapped[str] = mapped_column(index=True)
+    login: Mapped[str]
+    password: Mapped[str]
+
+async def init_db():
+    async with engine.begin() as conn:
+        # Создаем все таблицы, если их нет
+        await conn.run_sync(Base.metadata.create_all)
+        
+        # --- МИГРАЦИИ ДЛЯ СТАРЫХ БАЗ ---
+        result = await conn.execute(text("PRAGMA table_info(users)"))
+        cols = [row[1] for row in result.fetchall()]
+        if 'is_blocked' not in cols:
+            await conn.execute(text("ALTER TABLE users ADD COLUMN is_blocked BOOLEAN DEFAULT 0"))
+        if 'active_fixed_devices' not in cols:
+            await conn.execute(text("ALTER TABLE users ADD COLUMN active_fixed_devices INTEGER"))
+        
+        if 'fixed_paid' not in cols:
+            await conn.execute(text("ALTER TABLE users ADD COLUMN fixed_paid FLOAT"))
+        if 'fixed_days' not in cols:
+            await conn.execute(text("ALTER TABLE users ADD COLUMN fixed_days INTEGER"))
+        result = await conn.execute(text("PRAGMA table_info(tariffs)"))
+        cols = [row[1] for row in result.fetchall()]
+        if 'limit_count' not in cols:
+            await conn.execute(text("ALTER TABLE tariffs ADD COLUMN limit_count INTEGER DEFAULT 0"))
+        if 'sold_count' not in cols:
+            await conn.execute(text("ALTER TABLE tariffs ADD COLUMN sold_count INTEGER DEFAULT 0"))
+        
+        print("Проверка базы данных завершена.")
+
+async def get_db():
+    async with async_session() as session:
+        yield session
